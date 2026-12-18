@@ -421,7 +421,7 @@ private struct ActiveSplitCard: View {
                 }
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Button {
                     if Permissions.hasAccessibility {
                         manager.gatherWindows()
@@ -430,16 +430,26 @@ private struct ActiveSplitCard: View {
                         Permissions.openAccessibilitySettings()
                     }
                 } label: {
-                    Label("Gather Windows", systemImage: "macwindow.on.rectangle")
+                    Label("Gather", systemImage: "macwindow.on.rectangle")
                         .frame(maxWidth: .infinity)
                 }
+                .help("Move stray windows onto the split displays")
+
+                Button {
+                    manager.realignDisplays()
+                } label: {
+                    Label("Re-align", systemImage: "arrow.triangle.2.circlepath")
+                        .frame(maxWidth: .infinity)
+                }
+                .help("Re-enforce display order, full resolution, and seam alignment")
 
                 Button {
                     manager.toggleStatsOverlay()
                 } label: {
-                    Label(manager.config.showStatsOverlay ? "Hide HUD" : "Stats HUD", systemImage: "gauge.with.dots.needle.67percent")
+                    Label(manager.config.showStatsOverlay ? "Hide HUD" : "HUD", systemImage: "gauge.with.dots.needle.67percent")
                         .frame(maxWidth: .infinity)
                 }
+                .help("Toggle live FPS and latency overlay (⌃⌥⇧S)")
             }
             .controlSize(.small)
         }
@@ -448,7 +458,12 @@ private struct ActiveSplitCard: View {
     }
 
     private var paneSummary: String {
-        let dims = info.panes.map { "\($0.pixelWidth)×\($0.pixelHeight)" }.joined(separator: "  |  ")
+        let dims: String
+        if info.panes.count <= 2 {
+            dims = info.panes.map { "\($0.pixelWidth)×\($0.pixelHeight)" }.joined(separator: "  |  ")
+        } else {
+            dims = "\(info.panes.count) displays · \(info.layout.shortTitle)"
+        }
         if let sel = manager.selectedDisplay, sel.uuid != info.physical.uuid {
             return "\(info.physical.name): \(dims)"
         }

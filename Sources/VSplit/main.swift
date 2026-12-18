@@ -16,10 +16,16 @@ final class GlobalHotKeys {
     private var refs: [EventHotKeyRef] = []
     private let onToggleSplit: () -> Void
     private let onToggleStats: () -> Void
+    private let onSelectLayout: (SplitLayout) -> Void
 
-    init(onToggleSplit: @escaping () -> Void, onToggleStats: @escaping () -> Void) {
+    init(
+        onToggleSplit: @escaping () -> Void,
+        onToggleStats: @escaping () -> Void,
+        onSelectLayout: @escaping (SplitLayout) -> Void
+    ) {
         self.onToggleSplit = onToggleSplit
         self.onToggleStats = onToggleStats
+        self.onSelectLayout = onSelectLayout
         install()
     }
 
@@ -51,8 +57,15 @@ final class GlobalHotKeys {
                 guard hkID.signature == GlobalHotKeys.hotKeySignature else { return OSStatus(eventNotHandledErr) }
                 let me = Unmanaged<GlobalHotKeys>.fromOpaque(userData).takeUnretainedValue()
                 DispatchQueue.main.async {
-                    if hkID.id == 1 { me.onToggleSplit() }
-                    if hkID.id == 2 { me.onToggleStats() }
+                    switch hkID.id {
+                    case 1: me.onToggleSplit()
+                    case 2: me.onToggleStats()
+                    case 3: me.onSelectLayout(.single)
+                    case 4: me.onSelectLayout(.even2)
+                    case 5: me.onSelectLayout(.even3)
+                    case 6: me.onSelectLayout(.quad2x2)
+                    default: break
+                    }
                 }
                 return noErr
             },
@@ -69,24 +82,23 @@ final class GlobalHotKeys {
         let mods = UInt32(controlKey | optionKey | shiftKey)
         let signature = Self.hotKeySignature
 
-        // Ctrl+Opt+Shift+V -> Toggle Split
-        var ref1: EventHotKeyRef?
-        let id1 = EventHotKeyID(signature: signature, id: 1)
-        let st1 = RegisterEventHotKey(UInt32(kVK_ANSI_V), mods, id1, GetApplicationEventTarget(), 0, &ref1)
-        if st1 == noErr, let ref1 {
-            refs.append(ref1)
-        } else {
-            Log.warn("hotkeys: failed to register Ctrl+Opt+Shift+V (status \(st1)); another app may own this shortcut")
-        }
-
-        // Ctrl+Opt+Shift+S -> Toggle Stats HUD
-        var ref2: EventHotKeyRef?
-        let id2 = EventHotKeyID(signature: signature, id: 2)
-        let st2 = RegisterEventHotKey(UInt32(kVK_ANSI_S), mods, id2, GetApplicationEventTarget(), 0, &ref2)
-        if st2 == noErr, let ref2 {
-            refs.append(ref2)
-        } else {
-            Log.warn("hotkeys: failed to register Ctrl+Opt+Shift+S (status \(st2)); another app may own this shortcut")
+        let bindings: [(id: UInt32, key: Int, label: String)] = [
+            (1, kVK_ANSI_V, "Ctrl+Opt+Shift+V"),
+            (2, kVK_ANSI_S, "Ctrl+Opt+Shift+S"),
+            (3, kVK_ANSI_1, "Ctrl+Opt+Shift+1"),
+            (4, kVK_ANSI_2, "Ctrl+Opt+Shift+2"),
+            (5, kVK_ANSI_3, "Ctrl+Opt+Shift+3"),
+            (6, kVK_ANSI_4, "Ctrl+Opt+Shift+4"),
+        ]
+        for b in bindings {
+            var ref: EventHotKeyRef?
+            let hkID = EventHotKeyID(signature: signature, id: b.id)
+            let st = RegisterEventHotKey(UInt32(b.key), mods, hkID, GetApplicationEventTarget(), 0, &ref)
+            if st == noErr, let ref {
+                refs.append(ref)
+            } else {
+                Log.warn("hotkeys: failed to register \(b.label) (status \(st)); another app may own this shortcut")
+            }
         }
     }
 }
@@ -148,7 +160,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         hotKeys = GlobalHotKeys(
             onToggleSplit: { [weak self] in self?.manager.toggleSplit() },
-            onToggleStats: { [weak self] in self?.manager.toggleStatsOverlay() }
+            onToggleStats: { [weak self] in self?.manager.toggleStatsOverlay() },
+            onSelectLayout: { [weak self] layout in self?.manager.applyLayout(layout) }
         )
 
         installSignalHandlers()

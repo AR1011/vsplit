@@ -21,12 +21,21 @@ public struct VSplitConfig: Codable, Equatable, Sendable {
     public var autoSplitNewUltrawides: Bool = true
     /// Default layout applied to newly auto-split ultrawide monitors.
     public var defaultUltrawideLayout: SplitLayout = .even2
-    /// Custom ratios remembered for the Custom layout option.
+    /// Custom ratios remembered for the Custom layout option (2, 3, or 4 columns).
     public var customRatios: [Double] = [0.5, 0.5]
     /// When false (default), CAMetalLayer presents immediately without waiting for VSync (~4 ms vs ~14 ms).
     public var displaySyncEnabled: Bool = false
     /// Capture and composite in 10-bit wide color (ARGB2101010) instead of 8-bit BGRA.
     public var tenBitColor: Bool = false
+    /// Composite the mouse pointer directly in Metal at live pointer coordinates instead of baking it into
+    /// ScreenCaptureKit frames — cuts perceived mouse latency and prevents idle cursor moves from waking capture.
+    public var lowLatencyCursor: Bool = true
+    /// Cap capture & Metal drawable pixels to the physical monitor's true native panel pixels on scaled HiDPI modes
+    /// (saves ~55% GPU & ScreenCaptureKit memory bandwidth on scaled 49" monitors).
+    public var matchNativePanelPixels: Bool = true
+    /// Match CAMetalLayer directly to the physical monitor's ICC color profile so WindowServer skips full-screen
+    /// color-matching shaders and promotes Direct-to-Display scanout on wide-gamut OLED panels.
+    public var directColorScanout: Bool = false
     /// Draw a subtle 2 px hairline divider between virtual displays on the physical monitor.
     public var showSeamDivider: Bool = false
     /// Prevent the cursor from wandering onto the parked physical canvas display.
@@ -48,6 +57,9 @@ public struct VSplitConfig: Codable, Equatable, Sendable {
         customRatios = try c.decodeIfPresent([Double].self, forKey: .customRatios) ?? d.customRatios
         displaySyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .displaySyncEnabled) ?? d.displaySyncEnabled
         tenBitColor = try c.decodeIfPresent(Bool.self, forKey: .tenBitColor) ?? d.tenBitColor
+        lowLatencyCursor = try c.decodeIfPresent(Bool.self, forKey: .lowLatencyCursor) ?? d.lowLatencyCursor
+        matchNativePanelPixels = try c.decodeIfPresent(Bool.self, forKey: .matchNativePanelPixels) ?? d.matchNativePanelPixels
+        directColorScanout = try c.decodeIfPresent(Bool.self, forKey: .directColorScanout) ?? d.directColorScanout
         showSeamDivider = try c.decodeIfPresent(Bool.self, forKey: .showSeamDivider) ?? d.showSeamDivider
         cursorGuardEnabled = try c.decodeIfPresent(Bool.self, forKey: .cursorGuardEnabled) ?? d.cursorGuardEnabled
         gatherWindowsOnActivate = try c.decodeIfPresent(Bool.self, forKey: .gatherWindowsOnActivate) ?? d.gatherWindowsOnActivate

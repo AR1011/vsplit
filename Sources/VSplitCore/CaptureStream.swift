@@ -14,6 +14,7 @@ public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     public let pixelHeight: Int
     public let refreshRate: Double
     public let tenBit: Bool
+    public let showsCursor: Bool
     public let colorSpaceName: CFString
 
     private let stateLock = NSLock()
@@ -50,6 +51,7 @@ public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         pixelHeight: Int,
         refreshRate: Double,
         tenBit: Bool,
+        showsCursor: Bool = true,
         colorSpaceName: CFString
     ) {
         self.paneIndex = paneIndex
@@ -58,6 +60,7 @@ public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         self.pixelHeight = pixelHeight
         self.refreshRate = refreshRate
         self.tenBit = tenBit
+        self.showsCursor = showsCursor
         self.colorSpaceName = colorSpaceName
         self.queue = DispatchQueue(label: "dev.vsplit.sck.\(paneIndex)", qos: .userInteractive)
         super.init()
@@ -148,9 +151,9 @@ public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         cfg.colorSpaceName = colorSpaceName
         // `.zero` delivers at the virtual display's native refresh rate without beat-frequency frame drops.
         cfg.minimumFrameInterval = .zero
-        // Depth 6 avoids ScreenCaptureKit IOSurface pool starvation when 2-3 panes run at 120-240 Hz.
+        // Depth 6 avoids ScreenCaptureKit IOSurface pool starvation when 2-4 panes run at 120-240 Hz.
         cfg.queueDepth = 6
-        cfg.showsCursor = true
+        cfg.showsCursor = showsCursor
         cfg.capturesAudio = false
 
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)

@@ -171,7 +171,7 @@ MainActor.assumeIsolated {
 
         // Settings window preview (sized cleanly to show all sections without clipping any row)
         let settings = SettingsRootView(manager: manager, previewLaunchAtLogin: true)
-            .frame(width: 540, height: 1168)
+            .frame(width: 540, height: 1410)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(scheme.windowBackground))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
             .padding(18)

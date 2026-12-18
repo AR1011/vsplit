@@ -61,6 +61,8 @@ public struct SettingsRootView: View {
     @State private var customPaneCount: Int = 2
     @State private var customSplit1: Double = 0.60
     @State private var customSplit2: Double = 0.50
+    @State private var checkingUpdates = false
+    @State private var updateStatus: UpdateCheckResult?
     private let previewMode: Bool
 
     public init(manager: SplitManager, previewLaunchAtLogin: Bool? = nil) {
@@ -120,6 +122,7 @@ public struct SettingsRootView: View {
                 Picker("Virtual displays", selection: $customPaneCount) {
                     Text("2 Monitors").tag(2)
                     Text("3 Monitors").tag(3)
+                    Text("4 Monitors").tag(4)
                 }
                 .pickerStyle(.segmented)
 
@@ -133,7 +136,7 @@ public struct SettingsRootView: View {
                             .monospacedDigit()
                             .frame(width: 76, alignment: .trailing)
                     }
-                } else {
+                } else if customPaneCount == 3 {
                     HStack {
                         Text("Center \(Int((customSplit2 * 100).rounded()))%")
                             .monospacedDigit()
@@ -141,6 +144,17 @@ public struct SettingsRootView: View {
                         Slider(value: $customSplit2, in: 0.34...0.66, step: 0.02)
                         let side = Int((((1 - customSplit2) / 2) * 100).rounded())
                         Text("Sides \(side)%")
+                            .monospacedDigit()
+                            .frame(width: 70, alignment: .trailing)
+                    }
+                } else {
+                    HStack {
+                        Text("Inner \(Int((customSplit2 * 100).rounded()))%")
+                            .monospacedDigit()
+                            .frame(width: 82, alignment: .leading)
+                        Slider(value: $customSplit2, in: 0.40...0.64, step: 0.04)
+                        let outer = Int((((1 - customSplit2) / 2) * 100).rounded())
+                        Text("Outer \(outer)%")
                             .monospacedDigit()
                             .frame(width: 70, alignment: .trailing)
                     }
@@ -163,11 +177,38 @@ public struct SettingsRootView: View {
             // Performance & Metal Rendering
             Section {
                 Toggle(isOn: Binding(
+                    get: { manager.config.lowLatencyCursor },
+                    set: { val in manager.updateConfig { $0.lowLatencyCursor = val } }
+                )) {
+                    Text("Zero-latency Metal cursor")
+                    Text("Composites the pointer directly in Metal instead of capturing it through ScreenCaptureKit.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+
+                Toggle(isOn: Binding(
+                    get: { manager.config.matchNativePanelPixels },
+                    set: { val in manager.updateConfig { $0.matchNativePanelPixels = val } }
+                )) {
+                    Text("Match native panel pixels on scaled HiDPI")
+                    Text("Avoids oversampling scaled HiDPI modes beyond the monitor's physical pixels (~55% less GPU bandwidth).")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+
+                Toggle(isOn: Binding(
                     get: { !manager.config.displaySyncEnabled },
                     set: { lowLatency in manager.updateConfig { $0.displaySyncEnabled = !lowLatency } }
                 )) {
                     Text("Ultra-low latency Metal present")
                     Text("Presents frames without waiting for VSync (~4 ms vs ~14 ms). Turn off if you notice tearing.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+
+                Toggle(isOn: Binding(
+                    get: { manager.config.directColorScanout },
+                    set: { val in manager.updateConfig { $0.directColorScanout = val } }
+                )) {
+                    Text("Direct color scanout (wide-gamut fast path)")
+                    Text("Matches the monitor's ICC color profile directly so WindowServer skips full-screen color conversion.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
 
@@ -248,11 +289,48 @@ public struct SettingsRootView: View {
                     Text(err).font(.caption).foregroundStyle(.orange)
                 }
 
-                LabeledContent("Toggle Split Shortcut") {
-                    Text("⌃⌥⇧V").monospaced()
+                LabeledContent("Toggle Split / Stats HUD") {
+                    Text("⌃⌥⇧V  ·  ⌃⌥⇧S").monospaced()
                 }
-                LabeledContent("Stats Overlay Shortcut") {
-                    Text("⌃⌥⇧S").monospaced()
+                LabeledContent("Quick Layouts (1 / 2 / 3 / 2×2)") {
+                    Text("⌃⌥⇧1 – ⌃⌥⇧4").monospaced()
+                }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Updates (v\(UpdateChecker.currentVersion))")
+                            .font(.system(size: 12))
+                        if let status = updateStatus {
+                            switch status {
+                            case .upToDate:
+                                Text("You're up to date.")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                            case .updateAvailable(let latest, _, _):
+                                Text("VSplit \(latest) is available.")
+                                    .font(.system(size: 11)).foregroundStyle(Color.accentColor)
+                            case .failed(let msg):
+                                Text(msg)
+                                    .font(.system(size: 11)).foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                    Spacer()
+                    if case .updateAvailable(_, _, let url) = updateStatus {
+                        Button("Download…") { NSWorkspace.shared.open(url) }
+                    } else if checkingUpdates {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Button("Check for Updates…") {
+                            checkingUpdates = true
+                            Task {
+                                let res = await UpdateChecker.checkNow()
+                                await MainActor.run {
+                                    updateStatus = res
+                                    checkingUpdates = false
+                                }
+                            }
+                        }
+                    }
                 }
 
                 HStack {
@@ -276,7 +354,10 @@ public struct SettingsRootView: View {
                 launchAtLogin = Permissions.launchAtLoginEnabled
             }
             let r = manager.config.customRatios
-            if r.count == 3 {
+            if r.count == 4 {
+                customPaneCount = 4
+                customSplit2 = min(max(r[1] + r[2], 0.40), 0.64)
+            } else if r.count == 3 {
                 customPaneCount = 3
                 customSplit2 = min(max(r[1], 0.34), 0.66)
             } else if r.count == 2 {
@@ -289,9 +370,13 @@ public struct SettingsRootView: View {
     private var customLayout: SplitLayout {
         if customPaneCount == 2 {
             return .custom([customSplit1, 1.0 - customSplit1])
-        } else {
+        } else if customPaneCount == 3 {
             let side = (1.0 - customSplit2) / 2.0
             return .custom([side, customSplit2, side])
+        } else {
+            let outer = (1.0 - customSplit2) / 2.0
+            let inner = customSplit2 / 2.0
+            return .custom([outer, inner, inner, outer])
         }
     }
 }

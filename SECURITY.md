@@ -1,6 +1,6 @@
 # Security Policy
 
-VSplit runs completely locally on your Mac. It makes no network connections, opens no listening sockets, and sends no telemetry.
+VSplit runs locally on your Mac. It opens no listening sockets, sends no telemetry, and makes no background network connections. The only network request VSplit can ever make is an explicit, user-triggered **Check for Updates…** read-only HTTPS GET to `https://api.github.com/repos/AR1011/vsplit/releases/latest`.
 
 ## Permissions used
 

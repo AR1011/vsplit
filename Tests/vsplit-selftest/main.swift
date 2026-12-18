@@ -221,5 +221,122 @@ runTest("Clamshell mode always anchors V0 (Left) at (0,0) and V1 (Right) strictl
     check(!TopologyPlanner.overlapsOrSharesEdge(parked, CGRect(x: 2560, y: 0, width: 2560, height: 1440)), "no shared edge with V1")
 }
 
+runTest("4-display 2x2 Quad, Main+2 Stacked, and 4 Columns 2D layouts") {
+    // 2x2 Quad on 57" 7680x2160 @2x (3840x1080 pt)
+    let quad = SplitPlanner.plan(
+        pointWidth: 3840,
+        pointHeight: 1080,
+        canvasPixelWidth: 7680,
+        canvasPixelHeight: 2160,
+        scale: 2,
+        refreshRate: 120,
+        physicalSizeMM: CGSize(width: 1396, height: 393),
+        layout: .quad2x2
+    )
+    check(quad.count == 4, "quad2x2 has 4 panes")
+    check(quad[0].canvasRectPt == CGRect(x: 0, y: 0, width: 1920, height: 540), "quad top-left")
+    check(quad[1].canvasRectPt == CGRect(x: 1920, y: 0, width: 1920, height: 540), "quad top-right")
+    check(quad[2].canvasRectPt == CGRect(x: 0, y: 540, width: 1920, height: 540), "quad bottom-left")
+    check(quad[3].canvasRectPt == CGRect(x: 1920, y: 540, width: 1920, height: 540), "quad bottom-right")
+
+    let quadArr = TopologyPlanner.planArrangement(
+        physicalFrame: CGRect(x: 0, y: 0, width: 3840, height: 1080),
+        virtualLocalFrames: quad.map(\.canvasRectPt),
+        otherDisplayFrames: []
+    )
+    check(quadArr.virtualOrigins == [
+        CGPoint(x: 0, y: 0), CGPoint(x: 1920, y: 0),
+        CGPoint(x: 0, y: 540), CGPoint(x: 1920, y: 540),
+    ], "quad 2D topology origins exact")
+
+    // Main + 2 Stacked on 5120x1440
+    let stack = SplitPlanner.plan(
+        pointWidth: 5120,
+        pointHeight: 1440,
+        canvasPixelWidth: 5120,
+        canvasPixelHeight: 1440,
+        scale: 1,
+        refreshRate: 144,
+        physicalSizeMM: CGSize(width: 1190, height: 335),
+        layout: .mainAndStack
+    )
+    check(stack.count == 3, "mainAndStack has 3 panes")
+    check(stack[0].canvasRectPt.height == 1440 && stack[1].canvasRectPt.height == 720 && stack[2].canvasRectPt.height == 720, "main full height, right stacked")
+    check(stack[0].canvasRectPt.maxX == stack[1].canvasRectPt.minX && stack[1].canvasRectPt.maxY == stack[2].canvasRectPt.minY, "mainAndStack seams exact")
+
+    // 4 Columns on 5120x1440
+    let cols4 = SplitPlanner.plan(
+        pointWidth: 5120,
+        pointHeight: 1440,
+        canvasPixelWidth: 5120,
+        canvasPixelHeight: 1440,
+        scale: 1,
+        refreshRate: 144,
+        physicalSizeMM: CGSize(width: 1190, height: 335),
+        layout: .even4
+    )
+    check(cols4.count == 4 && cols4.allSatisfy { $0.pointWidth == 1280 }, "4 columns exact 1280pt each")
+}
+
+runTest("Native-panel pixel cap caps captureWidth/Height on scaled HiDPI") {
+    // 5120x1440 physical panel running scaled HiDPI "Looks like 3840x1080" (7680x2160 virtual backing)
+    let panes = SplitPlanner.plan(
+        pointWidth: 3840,
+        pointHeight: 1080,
+        canvasPixelWidth: 5120,
+        canvasPixelHeight: 1440,
+        scale: 2,
+        refreshRate: 144,
+        physicalSizeMM: CGSize(width: 1190, height: 335),
+        layout: .even2
+    )
+    check(panes.count == 2, "2 panes")
+    check(panes[0].pixelWidth == 3840 && panes[0].pixelHeight == 2160, "virtual display keeps 2x Retina backing")
+    check(panes[0].captureWidth == 2560 && panes[0].captureHeight == 1440, "capture capped to native panel pixels")
+    check(panes[0].canvasRectPx.width == 2560 && panes[1].canvasRectPx.maxX == 5120, "canvas tiles 5120px exactly")
+}
+
+runTest("CursorCanvasProjector projects 2x2 Quad coordinates accurately") {
+    let vBounds = [
+        CGRect(x: 0, y: 0, width: 1920, height: 540),
+        CGRect(x: 1920, y: 0, width: 1920, height: 540),
+        CGRect(x: 0, y: 540, width: 1920, height: 540),
+        CGRect(x: 1920, y: 540, width: 1920, height: 540),
+    ]
+    let pxRects = [
+        CGRect(x: 0, y: 0, width: 3840, height: 1080),
+        CGRect(x: 3840, y: 0, width: 3840, height: 1080),
+        CGRect(x: 0, y: 1080, width: 3840, height: 1080),
+        CGRect(x: 3840, y: 1080, width: 3840, height: 1080),
+    ]
+    // Center of bottom-right virtual display -> (5760, 1620) in 7680x2160 canvas pixels
+    let proj = CursorCanvasProjector.project(
+        cgPoint: CGPoint(x: 2880, y: 810),
+        virtualBounds: vBounds,
+        paneRectsPx: pxRects,
+        cursorSizePt: CGSize(width: 20, height: 20),
+        hotSpotPt: CGPoint(x: 4, y: 4)
+    )
+    check(proj.visible, "cursor visible inside bottom-right pane")
+    check(abs(proj.canvasRectPx.minX - (5760 - 8)) < 1.0 && abs(proj.canvasRectPx.minY - (1620 - 8)) < 1.0, "hotspot-adjusted pixel coords exact")
+
+    // Cursor outside virtual displays (e.g. on MacBook below) -> hidden
+    let offscreen = CursorCanvasProjector.project(
+        cgPoint: CGPoint(x: 1500, y: 1500),
+        virtualBounds: vBounds,
+        paneRectsPx: pxRects,
+        cursorSizePt: CGSize(width: 20, height: 20),
+        hotSpotPt: .zero
+    )
+    check(!offscreen.visible, "cursor hidden when on built-in MacBook display")
+}
+
+runTest("UpdateChecker semver comparison") {
+    check(UpdateChecker.isNewer("0.2.0", than: "0.1.2"), "0.2.0 > 0.1.2")
+    check(UpdateChecker.isNewer("1.0.0", than: "0.9.9"), "1.0.0 > 0.9.9")
+    check(!UpdateChecker.isNewer("0.2.0", than: "0.2.0"), "equal is not newer")
+    check(!UpdateChecker.isNewer("0.1.9", than: "0.2.0"), "older is not newer")
+}
+
 print("Result: \(passed) assertions passed, \(failures) failed.")
 exit(failures == 0 ? 0 : 1)

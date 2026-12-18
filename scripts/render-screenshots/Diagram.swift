@@ -113,12 +113,12 @@ private struct HowItWorksDiagram: View {
             PipelineColumn(
                 symbol: "rectangle.split.2x1",
                 title: "Virtual Displays",
-                subtitle: "2 or 3 independent macOS monitors.",
+                subtitle: "2, 3, or 4 independent macOS monitors.",
                 steps: [
                     ("plus.rectangle.on.rectangle", "Create displays", "CGVirtualDisplay, exact HiDPI & Hz"),
-                    ("arrow.left.and.right.square", "Arrange topology", "Replaces ultrawide in display space"),
-                    ("cursorarrow.motionlines", "Native input & Spaces", "100% WindowServer, no key injection"),
-                    ("record.circle", "Zero-copy capture", "ScreenCaptureKit, BGRA / 10-bit P3"),
+                    ("arrow.left.and.right.square", "Arrange 1D / 2D grid", "Replaces ultrawide in display space"),
+                    ("cursorarrow.motionlines", "Native input & Spaces", "100% WindowServer, live Metal cursor"),
+                    ("record.circle", "Zero-copy capture", "ScreenCaptureKit, native panel cap"),
                 ],
                 up: false,
                 footer: "Auto-pauses on Lock Screen, Screen Saver & unplug."
@@ -140,10 +140,10 @@ private struct HowItWorksDiagram: View {
                 title: "Physical Ultrawide",
                 subtitle: "One Thunderbolt or HDMI cable.",
                 steps: [
-                    ("macwindow", "Full-bleed canvas", "Borderless panel above Dock & Menu"),
-                    ("bolt.fill", "Present to glass", "CAMetalLayer, ~4 ms without VSync"),
-                    ("rectangle.grid.2x2", "Single GPU pass", "1:1 pixel viewports, optional divider"),
-                    ("cpu", "Wrap textures", "CVMetalTextureCache, zero copies"),
+                    ("macwindow", "Full-bleed canvas", "Direct CAMetalLayer backing view"),
+                    ("bolt.fill", "Present to glass", "Minimum-interval pacer, ~4 ms"),
+                    ("rectangle.grid.2x2", "Single GPU pass", "1:1 viewports + live cursor + seams"),
+                    ("cpu", "Direct IOSurface cache", "Zero per-frame CoreVideo allocations"),
                 ],
                 up: true,
                 footer: "0% GPU when idle; Direct-to-Display scanout."

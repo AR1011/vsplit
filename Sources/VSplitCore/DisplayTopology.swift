@@ -22,26 +22,23 @@ public enum TopologyPlanner {
         return false
     }
 
-    /// Places `virtualSizes` side-by-side starting at `physicalFrame.origin` (or `(0, 0)` when no other display
-    /// occupies the primary origin, such as clamshell mode — preventing CoreGraphics from arbitrarily re-normalizing
-    /// and swapping virtual displays), and parks the physical monitor touching only a corner (zero shared edge).
+    /// Places 1D or 2D `virtualLocalFrames` (each pane's `canvasRectPt` relative to `(0, 0)`) starting at
+    /// `physicalFrame.origin` (or `(0, 0)` when no other display occupies the primary origin, such as clamshell mode),
+    /// and parks the physical monitor touching only a corner (zero shared edge).
     public static func planArrangement(
         physicalFrame: CGRect,
-        virtualSizes: [CGSize],
+        virtualLocalFrames: [CGRect],
         otherDisplayFrames: [CGRect]
     ) -> Arrangement {
         let hasOtherPrimary = otherDisplayFrames.contains { abs($0.minX) < 1.0 && abs($0.minY) < 1.0 }
         let startOrigin = hasOtherPrimary ? physicalFrame.origin : .zero
 
         var virtualOrigins: [CGPoint] = []
-        var x = startOrigin.x
-        let y = startOrigin.y
         var virtualFrames: [CGRect] = []
-        for size in virtualSizes {
-            let origin = CGPoint(x: x.rounded(), y: y.rounded())
+        for local in virtualLocalFrames {
+            let origin = CGPoint(x: (startOrigin.x + local.minX).rounded(), y: (startOrigin.y + local.minY).rounded())
             virtualOrigins.append(origin)
-            virtualFrames.append(CGRect(origin: origin, size: size))
-            x += size.width
+            virtualFrames.append(CGRect(origin: origin, size: local.size))
         }
 
         let occupied = otherDisplayFrames + virtualFrames
@@ -72,6 +69,25 @@ public enum TopologyPlanner {
         return Arrangement(
             virtualOrigins: virtualOrigins,
             parkedPhysicalOrigin: CGPoint(x: parked.x.rounded(), y: parked.y.rounded())
+        )
+    }
+
+    /// Convenience overload for horizontal 1D column layouts.
+    public static func planArrangement(
+        physicalFrame: CGRect,
+        virtualSizes: [CGSize],
+        otherDisplayFrames: [CGRect]
+    ) -> Arrangement {
+        var x: CGFloat = 0
+        let localFrames = virtualSizes.map { s -> CGRect in
+            let r = CGRect(x: x, y: 0, width: s.width, height: s.height)
+            x += s.width
+            return r
+        }
+        return planArrangement(
+            physicalFrame: physicalFrame,
+            virtualLocalFrames: localFrames,
+            otherDisplayFrames: otherDisplayFrames
         )
     }
 }
@@ -145,7 +161,7 @@ public final class DisplayTopology {
         let baseFrame = CGRect(origin: baseOrigin, size: CGSize(width: physical.pointWidth, height: physical.pointHeight))
         let arrangement = TopologyPlanner.planArrangement(
             physicalFrame: baseFrame,
-            virtualSizes: virtuals.map { CGSize(width: $0.spec.pointWidth, height: $0.spec.pointHeight) },
+            virtualLocalFrames: virtuals.map(\.spec.canvasRectPt),
             otherDisplayFrames: otherFrames
         )
 
@@ -204,10 +220,10 @@ public final class DisplayTopology {
         return true
     }
 
-    /// Returns true if all virtual displays are arranged strictly left-to-right in pane order (`V0 | V1 [| V2]`),
-    /// aligned horizontally, non-overlapping with the parked physical display, and the physical display is still
-    /// un-mirrored at its full pre-split width/height.
-    public func areVirtualsOrderedLeftToRight(
+    /// Returns true if all virtual displays sit at their exact expected 1D/2D grid offsets relative to `V0`,
+    /// non-overlapping with the parked physical display, and the physical display is still un-mirrored at its
+    /// full pre-split width/height.
+    public func areVirtualsOrderedCorrectly(
         virtuals: [VirtualDisplay],
         physicalID: CGDirectDisplayID,
         expectedPhysicalSize: CGSize? = nil
@@ -221,11 +237,16 @@ public final class DisplayTopology {
                 return false
             }
         }
+        let origin0 = vBounds[0].origin
+        let local0 = virtuals[0].spec.canvasRectPt.origin
         for i in 1..<vBounds.count {
-            let prev = vBounds[i - 1]
-            let curr = vBounds[i]
-            if abs(curr.minX - prev.maxX) > 4.0 { return false }
-            if abs(curr.minY - prev.minY) > 4.0 { return false }
+            let expectedDX = virtuals[i].spec.canvasRectPt.minX - local0.x
+            let expectedDY = virtuals[i].spec.canvasRectPt.minY - local0.y
+            let actualDX = vBounds[i].minX - origin0.x
+            let actualDY = vBounds[i].minY - origin0.y
+            if abs(actualDX - expectedDX) > 4.0 || abs(actualDY - expectedDY) > 4.0 {
+                return false
+            }
         }
         if vBounds.contains(where: { $0.intersects(pBounds) }) { return false }
         return true
@@ -366,12 +387,14 @@ public enum WindowGather {
                 guard !overlap.isNull && (overlap.width * overlap.height) / frameArea >= 0.4 else { continue }
 
                 let relCenterX = max(0, min(1, (frame.midX - physBounds.minX) / physBounds.width))
-                let relTopY = max(0, min(1, (frame.minY - physBounds.minY) / physBounds.height))
+                let relCenterY = max(0, min(1, (frame.midY - physBounds.minY) / physBounds.height))
 
                 let target = targets.first { t in
                     let minU = t.canvasRectPt.minX / physBounds.width
                     let maxU = t.canvasRectPt.maxX / physBounds.width
-                    return relCenterX >= minU && relCenterX <= maxU
+                    let minV = t.canvasRectPt.minY / physBounds.height
+                    let maxV = t.canvasRectPt.maxY / physBounds.height
+                    return relCenterX >= minU && relCenterX <= maxU && relCenterY >= minV && relCenterY <= maxV
                 } ?? targets[0]
 
                 let dest = target.usableFrame
@@ -380,8 +403,9 @@ public enum WindowGather {
                     height: min(size.height, dest.height)
                 )
                 let localX = (frame.minX - physBounds.minX) - target.canvasRectPt.minX
+                let localY = (frame.minY - physBounds.minY) - target.canvasRectPt.minY
                 let clampedX = dest.minX + max(0, min(localX, dest.width - newSize.width))
-                let clampedY = dest.minY + max(0, min(relTopY * dest.height, dest.height - newSize.height))
+                let clampedY = dest.minY + max(0, min(localY, dest.height - newSize.height))
                 var newPos = CGPoint(x: clampedX.rounded(), y: clampedY.rounded())
 
                 guard let sizeVal = AXValueCreate(.cgSize, &newSize),

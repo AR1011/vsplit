@@ -17,6 +17,10 @@ public struct PhysicalDisplay: Identifiable, Equatable, Sendable {
     public let pointHeight: Int
     public let pixelWidth: Int
     public let pixelHeight: Int
+    /// True native physical pixel width of the monitor panel (detects scaled HiDPI oversampling).
+    public let nativePixelWidth: Int
+    /// True native physical pixel height of the monitor panel.
+    public let nativePixelHeight: Int
     public let backingScale: Int
     public let refreshRate: Double
     public let sizeInMillimeters: CGSize
@@ -34,6 +38,8 @@ public struct PhysicalDisplay: Identifiable, Equatable, Sendable {
         pointHeight: Int,
         pixelWidth: Int,
         pixelHeight: Int,
+        nativePixelWidth: Int? = nil,
+        nativePixelHeight: Int? = nil,
         backingScale: Int,
         refreshRate: Double,
         sizeInMillimeters: CGSize
@@ -50,9 +56,15 @@ public struct PhysicalDisplay: Identifiable, Equatable, Sendable {
         self.pointHeight = pointHeight
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
+        self.nativePixelWidth = nativePixelWidth ?? pixelWidth
+        self.nativePixelHeight = nativePixelHeight ?? pixelHeight
         self.backingScale = backingScale
         self.refreshRate = refreshRate
         self.sizeInMillimeters = sizeInMillimeters
+    }
+
+    public var isScaledHiDPI: Bool {
+        pixelWidth > nativePixelWidth || pixelHeight > nativePixelHeight
     }
 
     public var id: String { uuid }
@@ -149,6 +161,7 @@ public enum DisplayEnumerator {
             let fallbackName = isBuiltIn ? "Built-in Display" : "External Display \(id)"
             let name = screen?.localizedName ?? fallbackName
             let sizeMM = CGDisplayScreenSize(id)
+            let nativeSize = detectNativePanelPixels(displayID: id, fallbackW: pixelW, fallbackH: pixelH)
 
             result.append(PhysicalDisplay(
                 displayID: id,
@@ -163,6 +176,8 @@ public enum DisplayEnumerator {
                 pointHeight: pointH,
                 pixelWidth: pixelW,
                 pixelHeight: pixelH,
+                nativePixelWidth: nativeSize.width,
+                nativePixelHeight: nativeSize.height,
                 backingScale: scale,
                 refreshRate: hz,
                 sizeInMillimeters: sizeMM
@@ -182,5 +197,25 @@ public enum DisplayEnumerator {
         NSScreen.screens.first { screen in
             (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
         }
+    }
+
+    /// Detects the monitor's true native physical panel pixel dimensions (the largest 1:1 non-HiDPI mode
+    /// reported by the display). Prevents oversampling a 5120x1440 panel at 7680x2160 during scaled HiDPI modes.
+    private static func detectNativePanelPixels(
+        displayID: CGDirectDisplayID,
+        fallbackW: Int,
+        fallbackH: Int
+    ) -> (width: Int, height: Int) {
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(displayID, opts) as? [CGDisplayMode] else {
+            return (fallbackW, fallbackH)
+        }
+        // Physical panel native resolution is reported as the highest non-HiDPI mode where width == pixelWidth.
+        let oneToOne = modes.filter { $0.width == $0.pixelWidth && $0.height == $0.pixelHeight }
+        if let best = oneToOne.max(by: { ($0.pixelWidth * $0.pixelHeight) < ($1.pixelWidth * $1.pixelHeight) }),
+           best.pixelWidth > 0, best.pixelHeight > 0 {
+            return (best.pixelWidth, best.pixelHeight)
+        }
+        return (fallbackW, fallbackH)
     }
 }

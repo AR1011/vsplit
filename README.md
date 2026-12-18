@@ -1,6 +1,6 @@
 # VSplit
 
-Turn a single ultrawide monitor over one Thunderbolt or HDMI cable into two or three independent macOS displays.
+Turn a single ultrawide monitor over one Thunderbolt or HDMI cable into two, three, or four independent macOS displays.
 
 <p align="center">
   <picture>
@@ -21,16 +21,16 @@ Each split region behaves like its own real macOS monitor:
 
 ## Features
 
-- **Single-cable multi-monitor:** Split a 59" 7680×2160 ultrawide into two independent 4K (3840×2160 HiDPI) desktops, or split any 49"/57"/34" ultrawide into 2 or 3 displays.
-- **Zero-copy Metal pipeline:** `ScreenCaptureKit` delivers `IOSurface`-backed `32BGRA` (or optional 10-bit `ARGB2101010` Display P3) frames straight to `CVMetalTextureCache` with no encoding, no chroma subsampling, and no CPU copies. Text stays 1:1 pixel-sharp.
-- **Ultra-low latency present:** Presents directly to a full-bleed `CAMetalLayer` with `displaySyncEnabled = false` by default (configurable to VSync in Settings). Idle screens consume 0% GPU because ScreenCaptureKit only delivers changed frames.
-- **Seamless laptop plug / unplug:** Unplugging your Thunderbolt or HDMI cable immediately tears down the virtual displays so macOS moves all windows straight back to your MacBook screen. Plugging back in restores your saved layout automatically.
-- **Configurable layouts:** One-click presets in the menu bar panel (`Single`, `50 / 50`, `60 / 40`, `40 / 60`, `25 / 50 / 25`, `33 / 33 / 33`) plus a custom 2- or 3-pane ratio slider in Settings.
-- **Native mouse & keyboard:** Because the virtual displays take the physical monitor's exact position in macOS's display arrangement, mouse movement, trackpad gestures, scrolling, drag-and-drop, and keyboard focus are 100% native WindowServer behavior — no input injection required. A built-in Cursor Guard prevents the pointer from wandering onto the parked physical display.
-- **Optional window migration:** With Accessibility permission granted, activating a split automatically moves existing windows from the ultrawide onto their matching left/center/right virtual monitor.
+- **Single-cable multi-monitor (2, 3, or 4 displays):** Split a 57"/59" 7680×2160 ultrawide into two independent 4K (3840×2160 HiDPI) desktops, or split any ultrawide into 2, 3, or 4 monitors — including **Main + 2 Stacked**, **4 Columns**, and **2×2 Quad** 2D grids.
+- **Direct `IOSurface → Metal` pipeline:** `ScreenCaptureKit` delivers `IOSurface`-backed `32BGRA` (or optional 10-bit `ARGB2101010` Display P3) frames wrapped once per `IOSurfaceID` directly into `MTLTexture`s with zero per-frame CoreVideo allocations, no encoding, no chroma subsampling, and no CPU copies.
+- **Zero-latency Metal cursor overlay:** Composites the system cursor directly in Metal at live pointer coordinates instead of baking it into ScreenCaptureKit frames — cutting perceived pointer lag and avoiding unnecessary full-screen captures when moving the mouse on static desktops.
+- **Native-panel pixel cap & Direct-to-Display scanout:** Automatically avoids oversampling scaled HiDPI modes beyond the physical panel's native pixels (~55% less GPU/capture bandwidth on scaled 49" monitors), with an optional Direct color scanout fast path and zero-wait minimum-interval pacing (~4 ms to glass, 0% GPU when idle).
+- **Seamless laptop plug / unplug, Lock Screen & Screen Saver:** Unplugging immediately removes virtual displays so windows return to your MacBook screen; plugging back in restores your layout automatically. Pauses automatically on Lock Screen, Screen Saver, and Fast User Switching (promoting the physical monitor to primary while locked so `loginwindow` always shows the password prompt on screen).
+- **Configurable layouts & Re-align:** One-click presets in the menu bar panel (`Single`, `50 / 50`, `60 / 40`, `40 / 60`, `25 / 50 / 25`, `33 / 33 / 33`, `Main + 2`, `4 Cols`, `2×2 Quad`) plus a custom 2/3/4-column ratio slider in Settings and a one-click **Re-align** button.
 - **Global shortcuts:**
   - `⌃⌥⇧V` — Toggle split on / off
   - `⌃⌥⇧S` — Toggle the live FPS & latency stats overlay
+  - `⌃⌥⇧1` / `⌃⌥⇧2` / `⌃⌥⇧3` / `⌃⌥⇧4` — Switch directly to Single, 50/50, 33/33/33, or 2×2 Quad
 
 ## Requirements
 

@@ -80,6 +80,7 @@ public final class SplitManager: ObservableObject {
     private let virtualDisplays = VirtualDisplaySet()
     private let topology = DisplayTopology()
     private let cursorGuard = CursorGuard()
+    private let cursorOverlay = CursorOverlayTracker()
 
     private var captures: [PaneCapture] = []
     private var compositor: MetalCompositor?
@@ -321,18 +322,25 @@ public final class SplitManager: ObservableObject {
             config.save()
         }
 
+        let targetCanvasPxW = config.matchNativePanelPixels
+            ? min(display.pixelWidth, display.nativePixelWidth)
+            : display.pixelWidth
+        let targetCanvasPxH = config.matchNativePanelPixels
+            ? min(display.pixelHeight, display.nativePixelHeight)
+            : display.pixelHeight
+
         let specs = SplitPlanner.plan(
             pointWidth: display.pointWidth,
             pointHeight: display.pointHeight,
-            canvasPixelWidth: display.pixelWidth,
-            canvasPixelHeight: display.pixelHeight,
+            canvasPixelWidth: targetCanvasPxW,
+            canvasPixelHeight: targetCanvasPxH,
             scale: display.backingScale,
             refreshRate: display.refreshRate,
             physicalSizeMM: display.sizeInMillimeters,
             layout: layout
         )
         guard specs.count >= 2 else {
-            state = .error("Display \(display.name) is too narrow for \(layout.shortTitle).")
+            state = .error("Display \(display.name) is too small for \(layout.shortTitle).")
             return
         }
 
@@ -421,6 +429,23 @@ public final class SplitManager: ObservableObject {
         WindowGather.migrateWindowsAsync(fromPhysical: info.physical.displayID, into: virtualDisplays.displays)
     }
 
+    /// One-click recovery: re-applies the active split arrangement, restores full physical display mode if shifted,
+    /// re-syncs the canvas window & cursor trackers, and flashes the active seams briefly.
+    public func realignDisplays() {
+        guard !isSystemPaused, case .active(let info) = state else { return }
+        let vds = virtualDisplays.displays
+        guard !vds.isEmpty else { return }
+        Log.info("realign: manually re-enforcing topology and canvas for '\(info.physical.name)'")
+        suppressReconfigUntil = Date().addingTimeInterval(1.5)
+        for vd in vds { vd.selectBestMode() }
+        topology.applySplitArrangement(physical: info.physical, virtuals: vds)
+        canvasWindow?.syncToPhysicalScreen()
+        cursorGuard.refreshBounds()
+        cursorOverlay.refreshBounds()
+        cursorGuard.rescueIfOnPhysical(initialActivation: false)
+        compositor?.triggerSeamFlash()
+    }
+
     public func setAutoSplit(_ enabled: Bool, for display: PhysicalDisplay) {
         var profile = config.profiles[display.uuid] ?? DisplayProfile(
             displayName: display.name,
@@ -466,8 +491,14 @@ public final class SplitManager: ObservableObject {
         if old.showStatsOverlay != config.showStatsOverlay {
             updateCanvasOverlayAttachment()
         }
-        if old.tenBitColor != config.tenBitColor, case .active(let info) = state, !isSystemPaused {
+        if (old.tenBitColor != config.tenBitColor
+            || old.lowLatencyCursor != config.lowLatencyCursor
+            || old.directColorScanout != config.directColorScanout),
+           case .active(let info) = state, !isSystemPaused {
             restartPipelineForActiveSession(info)
+        } else if old.matchNativePanelPixels != config.matchNativePanelPixels,
+                  case .active(let info) = state, !isSystemPaused {
+            activate(display: info.physical, layout: info.layout, saveProfile: false, force: true)
         }
     }
 
@@ -561,7 +592,7 @@ public final class SplitManager: ObservableObject {
         let vds = virtualDisplays.displays
         guard vds.count >= 2 else { return }
         let expectedSize = CGSize(width: info.physical.pointWidth, height: info.physical.pointHeight)
-        guard !topology.areVirtualsOrderedLeftToRight(
+        guard !topology.areVirtualsOrderedCorrectly(
             virtuals: vds,
             physicalID: info.physical.displayID,
             expectedPhysicalSize: expectedSize
@@ -573,6 +604,7 @@ public final class SplitManager: ObservableObject {
         topology.applySplitArrangement(physical: info.physical, virtuals: vds)
         canvasWindow?.syncToPhysicalScreen()
         cursorGuard.refreshBounds()
+        cursorOverlay.refreshBounds()
         cursorGuard.rescueIfOnPhysical(initialActivation: false)
     }
 
@@ -582,18 +614,25 @@ public final class SplitManager: ObservableObject {
         gen: UInt64
     ) -> Bool {
         let display = info.physical
-        // Match the physical monitor's actual CGColorSpace on CAMetalLayer (so WindowServer skips an extra
-        // color-matching shader pass and can scan out directly to the display) while capturing SCStream in
-        // Display P3 / sRGB.
         let physColorSpace = CGDisplayCopyColorSpace(display.displayID)
         let canonicalName: CFString = (config.tenBitColor || physColorSpace.isWideGamutRGB)
             ? CGColorSpace.displayP3
             : CGColorSpace.sRGB
-        let layerColorSpace: CGColorSpace? = physColorSpace.name != nil ? physColorSpace : CGColorSpace(name: canonicalName)
+        let layerColorSpace: CGColorSpace?
+        if config.directColorScanout {
+            // Direct-to-Display fast path: tag CAMetalLayer with the monitor's exact ICC color space so
+            // WindowServer skips full-screen color-matching shaders.
+            layerColorSpace = physColorSpace
+        } else {
+            layerColorSpace = physColorSpace.name != nil ? physColorSpace : CGColorSpace(name: canonicalName)
+        }
+
+        let canvasW = info.panes.map { $0.canvasRectPx.maxX }.max() ?? CGFloat(display.pixelWidth)
+        let canvasH = info.panes.map { $0.canvasRectPx.maxY }.max() ?? CGFloat(display.pixelHeight)
 
         guard let comp = MetalCompositor(
             physicalDisplayID: display.displayID,
-            canvasSizePx: CGSize(width: display.pixelWidth, height: display.pixelHeight),
+            canvasSizePx: CGSize(width: canvasW, height: canvasH),
             paneRectsPx: info.panes.map(\.canvasRectPx),
             refreshRate: display.refreshRate,
             colorSpace: layerColorSpace,
@@ -618,6 +657,7 @@ public final class SplitManager: ObservableObject {
                 self.firstFrameWatchdog?.cancel()
                 self.firstFrameWatchdog = nil
                 self.captureRetryCount = 0
+                self.compositor?.triggerSeamFlash()
             }
         }
         comp.clearToBlack()
@@ -645,15 +685,29 @@ public final class SplitManager: ObservableObject {
         firstFrameWatchdog = watchdog
         DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: watchdog)
 
+        // Start zero-latency Metal cursor tracker when enabled (captures run with showsCursor = false).
+        if config.lowLatencyCursor {
+            cursorOverlay.onShapeChange = { [weak comp] snap in
+                comp?.updateCursorShape(snap)
+            }
+            cursorOverlay.onPositionChange = { [weak comp] proj in
+                comp?.updateCursorPosition(proj)
+            }
+            cursorOverlay.start(virtualIDs: info.virtualDisplayIDs, paneRectsPx: info.panes.map(\.canvasRectPx))
+        } else {
+            cursorOverlay.stop()
+        }
+
         var streams: [PaneCapture] = []
         for vd in virtuals {
             let cap = PaneCapture(
                 paneIndex: vd.spec.index,
                 displayID: vd.displayID,
-                pixelWidth: vd.spec.pixelWidth,
-                pixelHeight: vd.spec.pixelHeight,
+                pixelWidth: vd.spec.captureWidth,
+                pixelHeight: vd.spec.captureHeight,
                 refreshRate: vd.spec.refreshRate,
                 tenBit: config.tenBitColor,
+                showsCursor: !config.lowLatencyCursor,
                 colorSpaceName: canonicalName
             )
             cap.onFrame = { [weak comp] index, pb, capturedSec in
@@ -697,6 +751,7 @@ public final class SplitManager: ObservableObject {
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = nil
         cursorGuard.stop()
+        cursorOverlay.stop()
         for cap in captures { cap.stop() }
         captures.removeAll()
         compositor?.stop()
@@ -836,6 +891,7 @@ public final class SplitManager: ObservableObject {
                     guard let self, case .active = self.state, !self.isSystemPaused else { return }
                     self.canvasWindow?.syncToPhysicalScreen()
                     self.cursorGuard.refreshBounds()
+                    self.cursorOverlay.refreshBounds()
                     if Date() >= self.suppressReconfigUntil {
                         self.verifyAndRepairVirtualOrder(reason: "screen parameters change")
                     }
@@ -946,9 +1002,10 @@ public final class SplitManager: ObservableObject {
         guard case .active(let info) = state else { return }
         Log.info("pausing split for \(reason.rawValue)")
 
-        // Stop capture streams, stop CursorGuard, and hide CanvasWindow so macOS Lock Screen, Touch ID,
-        // Fast User Switching, and Screen Saver operate natively on the physical display with 0% GPU overhead.
+        // Stop capture streams, stop CursorGuard/CursorOverlay, and hide CanvasWindow so macOS Lock Screen,
+        // Touch ID, Fast User Switching, and Screen Saver operate natively on the physical display with 0% GPU overhead.
         cursorGuard.stop()
+        cursorOverlay.stop()
         for cap in captures { cap.stop() }
         captures.removeAll()
         canvasWindow?.orderOut(nil)
