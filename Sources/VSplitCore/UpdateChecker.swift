@@ -18,7 +18,7 @@ public enum UpdateChecker {
     }
 
     public static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.2"
     }
 
     public static func checkNow() async -> UpdateCheckResult {

@@ -11,11 +11,6 @@ public final class CanvasWindow: NSPanel {
     private let canvasView: CanvasHostView
     private var overlayView: NSView?
 
-    public var onStrayMouseEvent: (() -> Void)? {
-        get { canvasView.onStrayMouseEvent }
-        set { canvasView.onStrayMouseEvent = newValue }
-    }
-
     public init(physicalDisplayID: CGDirectDisplayID, compositor: MetalCompositor) {
         self.physicalDisplayID = physicalDisplayID
         self.compositor = compositor
@@ -37,6 +32,10 @@ public final class CanvasWindow: NSPanel {
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         canHide = false
+        // Click-through & no window animations so Mission Control / Dock gestures and Space switches never
+        // hit-test or animate the physical canvas overlay.
+        ignoresMouseEvents = true
+        animationBehavior = .none
         // Exclude from ScreenCaptureKit / screen sharing so sharing tools only see our virtual displays cleanly.
         sharingType = .none
         // Sit above Dock and Menu Bar, below macOS Screen Saver and Lock Screen.
@@ -102,9 +101,7 @@ public final class CanvasWindow: NSPanel {
 
 private final class CanvasHostView: NSView {
     private let metalLayer: CAMetalLayer
-    private var trackingArea: NSTrackingArea?
     private var liveScale: CGFloat?
-    var onStrayMouseEvent: (() -> Void)?
 
     init(frame: NSRect, metalLayer: CAMetalLayer) {
         self.metalLayer = metalLayer
@@ -138,22 +135,4 @@ private final class CanvasHostView: NSView {
         metalLayer.contentsScale = scale
         CATransaction.commit()
     }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let t = trackingArea { removeTrackingArea(t) }
-        let t = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(t)
-        trackingArea = t
-    }
-
-    override func mouseEntered(with event: NSEvent) { onStrayMouseEvent?() }
-    override func mouseMoved(with event: NSEvent) { onStrayMouseEvent?() }
-    override func mouseDown(with event: NSEvent) { onStrayMouseEvent?() }
-    override func rightMouseDown(with event: NSEvent) { onStrayMouseEvent?() }
 }

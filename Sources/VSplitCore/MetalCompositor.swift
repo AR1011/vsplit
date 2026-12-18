@@ -89,6 +89,8 @@ public final class MetalCompositor {
     private var lastRenderStartSec: Double = 0
     private var renderScheduled = false
     private var displaySyncEnabled: Bool
+    private var transientVSync = false
+    private var consecutiveDrawableTimeouts = 0
     private var stopped = false
     private var showSeamDivider: Bool
     private var firstFrameNotified = false
@@ -112,6 +114,8 @@ public final class MetalCompositor {
     public var onStats: ((CompositorStats) -> Void)?
     /// Fired once on the main queue when the first real captured frame is submitted.
     public var onFirstFrame: (() -> Void)?
+    /// Fired on the main queue if `CAMetalLayer.nextDrawable()` times out repeatedly (e.g. WindowServer / Mission Control stall).
+    public var onPipelineStall: (() -> Void)?
 
     public init?(
         physicalDisplayID: CGDirectDisplayID = 0,
@@ -213,8 +217,11 @@ public final class MetalCompositor {
         cursorProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
         flashStartSec = 0
         renderScheduled = false
+        transientVSync = false
+        consecutiveDrawableTimeouts = 0
         onStats = nil
         onFirstFrame = nil
+        onPipelineStall = nil
         lock.unlock()
 
         timer?.cancel()
@@ -231,11 +238,45 @@ public final class MetalCompositor {
 
     public func setDisplaySyncEnabled(_ enabled: Bool) {
         lock.lock()
+        let prevEffective = displaySyncEnabled || transientVSync
         displaySyncEnabled = enabled
+        let nextEffective = displaySyncEnabled || transientVSync
         lock.unlock()
-        DispatchQueue.main.async { [weak self] in
-            self?.layer.displaySyncEnabled = enabled
+        if prevEffective != nextEffective {
+            DispatchQueue.main.async { [weak self] in
+                self?.layer.displaySyncEnabled = nextEffective
+            }
         }
+    }
+
+    /// Temporarily engages VSync pacing during system compositor animations (such as Mission Control) so
+    /// unthrottled non-VSync presents never starve WindowServer or Dock animations.
+    public func setTransientVSync(_ active: Bool) {
+        lock.lock()
+        guard !stopped, transientVSync != active else { lock.unlock(); return }
+        let prevEffective = displaySyncEnabled || transientVSync
+        transientVSync = active
+        let nextEffective = displaySyncEnabled || transientVSync
+        lock.unlock()
+        if prevEffective != nextEffective {
+            DispatchQueue.main.async { [weak self] in
+                self?.layer.displaySyncEnabled = nextEffective
+            }
+        }
+    }
+
+    /// Schedules an immediate redraw of the latest pane buffers (e.g. right after exiting Mission Control or switching Spaces).
+    public func forceRedraw() {
+        lock.lock()
+        guard !stopped else { lock.unlock(); return }
+        let hasFrame = latestBuffers.contains(where: { $0 != nil })
+        var delay: Double? = nil
+        if hasFrame {
+            submittedSeq &+= 1
+            delay = scheduleDelayLocked(cursorOnly: false)
+        }
+        lock.unlock()
+        if let delay { scheduleRender(after: delay) }
     }
 
     public func setShowSeamDivider(_ show: Bool) {
@@ -367,7 +408,8 @@ public final class MetalCompositor {
         renderScheduled = true
         let now = CACurrentMediaTime()
         let elapsed = max(0, now - lastRenderStartSec)
-        let targetFactor: Double = (displaySyncEnabled || cursorOnly) ? 0.95 : 0.72
+        let syncPaced = displaySyncEnabled || transientVSync
+        let targetFactor: Double = (syncPaced || cursorOnly) ? 0.95 : 0.72
         let minInterval = targetFactor / refreshRate
         if elapsed >= minInterval {
             return 0
@@ -505,15 +547,24 @@ public final class MetalCompositor {
             let flashActive = flashStartSec > 0
             let hasPending = !stopped && (submittedSeq != renderedSeq || flashActive)
             droppedCount += 1
+            consecutiveDrawableTimeouts += 1
+            let stallCb = (consecutiveDrawableTimeouts == 3) ? onPipelineStall : nil
             renderScheduled = hasPending
             lock.unlock()
+            if let stallCb {
+                Log.warn("metal: 3 consecutive nextDrawable() timeouts; notifying pipeline stall recovery")
+                DispatchQueue.main.async { stallCb() }
+            }
             if hasPending {
-                renderQueue.asyncAfter(deadline: .now() + 0.006) { [weak self] in
+                renderQueue.asyncAfter(deadline: .now() + 0.016) { [weak self] in
                     self?.renderFrame()
                 }
             }
             return
         }
+        lock.lock()
+        consecutiveDrawableTimeouts = 0
+        lock.unlock()
 
         guard let cmd = commandQueue.makeCommandBuffer() else {
             lock.lock()
@@ -575,7 +626,12 @@ public final class MetalCompositor {
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rp) else {
             lock.lock()
             droppedCount += 1
+            let retry = !stopped && (submittedSeq != renderedSeq || flashStartSec > 0)
+            renderScheduled = retry
             lock.unlock()
+            if retry {
+                renderQueue.asyncAfter(deadline: .now() + 0.016) { [weak self] in self?.renderFrame() }
+            }
             return
         }
         enc.setRenderPipelineState(blitPipeline)

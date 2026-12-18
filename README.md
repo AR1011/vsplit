@@ -30,6 +30,7 @@ Each split region behaves like its own real macOS monitor:
 - **Global shortcuts:**
   - `⌃⌥⇧V` — Toggle split on / off
   - `⌃⌥⇧S` — Toggle the live FPS & latency stats overlay
+  - `⌃⌥⇧R` — Re-align displays, refresh capture streams, and rescue stranded windows
   - `⌃⌥⇧1` / `⌃⌥⇧2` / `⌃⌥⇧3` / `⌃⌥⇧4` — Switch directly to Single, 50/50, 33/33/33, or 2×2 Quad
 
 ## Requirements
@@ -63,7 +64,7 @@ scripts/release.sh 0.1.0 --no-publish
 ### Permissions
 
 1. **Screen Recording (required):** Needed by `ScreenCaptureKit` to capture the virtual displays and composite them onto your physical monitor. Grant permission in **System Settings › Privacy & Security › Screen & System Audio Recording** and restart VSplit if prompted.
-2. **Accessibility (optional):** Only needed if you want VSplit to automatically move existing windows from your ultrawide into the matching split panes on activation (or via **Gather Windows**).
+2. **Accessibility (recommended):** Lets VSplit automatically pull existing and newly opened windows (such as Finder, Chrome, or Full-Screen apps) off the parked physical display onto your active split pane.
 
 ## How it works
 

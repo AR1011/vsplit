@@ -352,18 +352,96 @@ public final class DisplayTopology {
     }
 }
 
-/// Moves standard application windows sitting on the parked physical display onto their corresponding virtual panes.
+/// Detects and moves application windows sitting on the parked physical display onto their corresponding virtual panes.
 /// Snapshots display geometry on the main thread and executes all AX IPC off-main so slow apps never stall the UI.
 public enum WindowGather {
+    public struct StrandedApp: Equatable, Sendable {
+        public let pid: pid_t
+        public let name: String
+    }
+
+    public struct PhysicalDisplayAudit: Equatable, Sendable {
+        public let strandedApps: [StrandedApp]
+        public let missionControlActive: Bool
+    }
+
     private struct PaneTarget: Sendable {
         let name: String
         let canvasRectPt: CGRect
         let usableFrame: CGRect
     }
 
+    private static let ignoredSystemOwners: Set<String> = [
+        "Window Server", "Dock", "Control Center", "Notification Center",
+        "Wallpaper", "Spotlight", "SystemUIServer", "loginwindow", "VSplit"
+    ]
+
+    /// Pure geometry helper: returns true if a window frame sits primarily on the parked physical monitor.
+    public static func isWindowOnPhysical(_ frame: CGRect, physicalBounds: CGRect) -> Bool {
+        guard physicalBounds.width > 0, physicalBounds.height > 0,
+              frame.width >= 80, frame.height >= 50 else { return false }
+        let overlap = frame.intersection(physicalBounds)
+        guard !overlap.isNull else { return false }
+        let frameArea = max(1, frame.width * frame.height)
+        if (overlap.width * overlap.height) / frameArea >= 0.30 { return true }
+        return physicalBounds.contains(CGPoint(x: frame.midX, y: frame.midY))
+    }
+
+    /// Fast (<0.3 ms), zero-Accessibility single-pass audit of WindowServer's on-screen window list:
+    /// 1. Detects real application windows trapped behind CanvasWindow on `physicalID`.
+    /// 2. Detects whether Mission Control / App Exposé is currently active on screen.
+    public static func auditPhysicalDisplay(_ physicalID: CGDirectDisplayID) -> PhysicalDisplayAudit {
+        let physBounds = CGDisplayBounds(physicalID)
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return PhysicalDisplayAudit(strandedApps: [], missionControlActive: false)
+        }
+
+        var missionControl = false
+        var seenPIDs = Set<pid_t>()
+        var stranded: [StrandedApp] = []
+
+        for w in list {
+            let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            guard let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict) else {
+                continue
+            }
+
+            if owner == "Dock" && layer >= 18 && rect.width >= 600 && rect.height >= 400 {
+                missionControl = true
+                continue
+            }
+
+            guard layer == 0,
+                  let pidNum = w[kCGWindowOwnerPID as String] as? NSNumber else {
+                continue
+            }
+            let pid = pid_t(pidNum.int32Value)
+            guard pid != myPID, !ignoredSystemOwners.contains(owner) else { continue }
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+            guard alpha > 0.01 else { continue }
+
+            if isWindowOnPhysical(rect, physicalBounds: physBounds), !seenPIDs.contains(pid) {
+                seenPIDs.insert(pid)
+                stranded.append(StrandedApp(pid: pid, name: owner.isEmpty ? "App" : owner))
+            }
+        }
+
+        stranded.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return PhysicalDisplayAudit(strandedApps: stranded, missionControlActive: missionControl)
+    }
+
+    /// Moves windows off `physicalID` onto `virtuals`.
+    /// - `onlyPIDs`: when non-nil, only inspects those PIDs (sub-millisecond targeted rescue when Finder/Chrome activates).
+    /// - `preferredPaneIndex`: when non-nil, places rescued windows directly onto that pane (e.g. the pane under the cursor)
+    ///   and raises them; when nil, maps each window spatially by its previous position on the ultrawide.
     public static func migrateWindowsAsync(
         fromPhysical physicalID: CGDirectDisplayID,
         into virtuals: [VirtualDisplay],
+        onlyPIDs: Set<pid_t>? = nil,
+        preferredPaneIndex: Int? = nil,
         completion: ((Int) -> Void)? = nil
     ) {
         guard !virtuals.isEmpty else {
@@ -371,7 +449,9 @@ public enum WindowGather {
             return
         }
         guard AXIsProcessTrusted() else {
-            Log.info("window gather: Accessibility not granted; skipping automatic migration")
+            if onlyPIDs == nil {
+                Log.info("window gather: Accessibility not granted; skipping automatic migration")
+            }
             completion?(0)
             return
         }
@@ -387,24 +467,71 @@ public enum WindowGather {
         }
         let myPID = ProcessInfo.processInfo.processIdentifier
         let appInfos: [(pid: pid_t, name: String)] = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != myPID }
+            .filter { app in
+                guard !app.isTerminated, app.processIdentifier != myPID else { return false }
+                if let onlyPIDs {
+                    return onlyPIDs.contains(app.processIdentifier)
+                }
+                return app.activationPolicy == .regular
+            }
             .map { ($0.processIdentifier, $0.localizedName ?? "app") }
 
+        guard !appInfos.isEmpty else {
+            completion?(0)
+            return
+        }
+
         DispatchQueue.global(qos: .userInitiated).async {
-            let moved = performMigration(physBounds: physBounds, targets: targets, apps: appInfos, physicalID: physicalID)
+            let result = performMigration(
+                physBounds: physBounds,
+                targets: targets,
+                apps: appInfos,
+                physicalID: physicalID,
+                preferredPaneIndex: preferredPaneIndex
+            )
+            // If we exited Full-Screen on any trapped window on `P`, schedule one follow-up move after macOS
+            // completes the ~0.4s Full-Screen exit transition.
+            if !result.exitedFullScreenPIDs.isEmpty {
+                let followUpApps = appInfos.filter { result.exitedFullScreenPIDs.contains($0.pid) }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.5) {
+                    _ = performMigration(
+                        physBounds: physBounds,
+                        targets: targets,
+                        apps: followUpApps,
+                        physicalID: physicalID,
+                        preferredPaneIndex: preferredPaneIndex
+                    )
+                }
+            }
             if let completion {
-                DispatchQueue.main.async { completion(moved) }
+                DispatchQueue.main.async { completion(result.moved) }
             }
         }
     }
+
+    private struct MigrationResult {
+        var moved: Int
+        var exitedFullScreenPIDs: Set<pid_t>
+    }
+
+    private static let allowedSubroles: Set<String> = [
+        "",
+        kAXStandardWindowSubrole as String,
+        kAXDialogSubrole as String,
+        kAXFloatingWindowSubrole as String,
+        kAXSystemDialogSubrole as String,
+    ]
 
     private static func performMigration(
         physBounds: CGRect,
         targets: [PaneTarget],
         apps: [(pid: pid_t, name: String)],
-        physicalID: CGDirectDisplayID
-    ) -> Int {
+        physicalID: CGDirectDisplayID,
+        preferredPaneIndex: Int?
+    ) -> MigrationResult {
         var moved = 0
+        var exitedFullScreenPIDs = Set<pid_t>()
+
         for app in apps {
             let axApp = AXUIElementCreateApplication(app.pid)
             AXUIElementSetMessagingTimeout(axApp, 0.2)
@@ -414,39 +541,59 @@ public enum WindowGather {
                   let windows = rawWindows as? [AXUIElement] else { continue }
 
             for window in windows {
-                guard stringAttr(window, kAXSubroleAttribute) == (kAXStandardWindowSubrole as String),
+                let subrole = stringAttr(window, kAXSubroleAttribute) ?? ""
+                guard allowedSubroles.contains(subrole),
                       !boolAttr(window, kAXMinimizedAttribute),
-                      !boolAttr(window, "AXFullScreen"),
                       let pos = pointAttr(window),
                       let size = sizeAttr(window) else { continue }
 
                 let frame = CGRect(origin: pos, size: size)
-                let overlap = frame.intersection(physBounds)
-                let frameArea = max(1, frame.width * frame.height)
-                guard !overlap.isNull && (overlap.width * overlap.height) / frameArea >= 0.4 else { continue }
+                guard isWindowOnPhysical(frame, physicalBounds: physBounds) else { continue }
 
-                let unionW = max(1, targets.map(\.canvasRectPt.maxX).max() ?? physBounds.width)
-                let unionH = max(1, targets.map(\.canvasRectPt.maxY).max() ?? physBounds.height)
-                let relCenterX = max(0, min(1, (frame.midX - physBounds.minX) / physBounds.width))
-                let relCenterY = max(0, min(1, (frame.midY - physBounds.minY) / physBounds.height))
+                // Exit Full-Screen on the hidden parked physical display first; macOS ignores position updates while full-screen.
+                if boolAttr(window, "AXFullScreen") {
+                    if AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse) == .success {
+                        exitedFullScreenPIDs.insert(app.pid)
+                        Log.info("window gather: exiting full-screen for '\(app.name)' trapped on parked physical display")
+                    }
+                    continue
+                }
 
-                let target = targets.first { t in
-                    let minU = t.canvasRectPt.minX / unionW
-                    let maxU = t.canvasRectPt.maxX / unionW
-                    let minV = t.canvasRectPt.minY / unionH
-                    let maxV = t.canvasRectPt.maxY / unionH
-                    return relCenterX >= minU && relCenterX <= maxU && relCenterY >= minV && relCenterY <= maxV
-                } ?? targets[0]
+                let target: PaneTarget
+                if let pref = preferredPaneIndex, pref >= 0, pref < targets.count {
+                    target = targets[pref]
+                } else {
+                    let unionW = max(1, targets.map(\.canvasRectPt.maxX).max() ?? physBounds.width)
+                    let unionH = max(1, targets.map(\.canvasRectPt.maxY).max() ?? physBounds.height)
+                    let relCenterX = max(0, min(1, (frame.midX - physBounds.minX) / physBounds.width))
+                    let relCenterY = max(0, min(1, (frame.midY - physBounds.minY) / physBounds.height))
+
+                    target = targets.first { t in
+                        let minU = t.canvasRectPt.minX / unionW
+                        let maxU = t.canvasRectPt.maxX / unionW
+                        let minV = t.canvasRectPt.minY / unionH
+                        let maxV = t.canvasRectPt.maxY / unionH
+                        return relCenterX >= minU && relCenterX <= maxU && relCenterY >= minV && relCenterY <= maxV
+                    } ?? targets[0]
+                }
 
                 let dest = target.usableFrame
                 var newSize = CGSize(
                     width: min(size.width, dest.width),
                     height: min(size.height, dest.height)
                 )
-                let localX = (frame.minX - physBounds.minX) - target.canvasRectPt.minX
-                let localY = (frame.minY - physBounds.minY) - target.canvasRectPt.minY
-                let clampedX = dest.minX + max(0, min(localX, dest.width - newSize.width))
-                let clampedY = max(dest.minY, min(dest.minY + localY, dest.maxY - newSize.height))
+                let clampedX: CGFloat
+                let clampedY: CGFloat
+                if preferredPaneIndex != nil {
+                    // Center rescued app windows cleanly on the active pane under the cursor.
+                    clampedX = dest.minX + max(0, (dest.width - newSize.width) / 2.0)
+                    clampedY = dest.minY + max(0, (dest.height - newSize.height) / 2.0)
+                } else {
+                    let localX = (frame.minX - physBounds.minX) - target.canvasRectPt.minX
+                    let localY = (frame.minY - physBounds.minY) - target.canvasRectPt.minY
+                    clampedX = dest.minX + max(0, min(localX, dest.width - newSize.width))
+                    clampedY = max(dest.minY, min(dest.minY + localY, dest.maxY - newSize.height))
+                }
                 var newPos = CGPoint(x: clampedX.rounded(), y: clampedY.rounded())
 
                 guard let sizeVal = AXValueCreate(.cgSize, &newSize),
@@ -457,6 +604,9 @@ public enum WindowGather {
                 if newSize != size { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal) }
 
                 if err == .success {
+                    if preferredPaneIndex != nil {
+                        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                    }
                     moved += 1
                     Log.info("window gather: moved '\(app.name)' -> \(target.name)")
                 }
@@ -466,7 +616,7 @@ public enum WindowGather {
         if moved > 0 {
             Log.info("window gather: migrated \(moved) window(s) off physical display \(physicalID)")
         }
-        return moved
+        return MigrationResult(moved: moved, exitedFullScreenPIDs: exitedFullScreenPIDs)
     }
 
     private static func usableArea(_ id: CGDirectDisplayID) -> CGRect {

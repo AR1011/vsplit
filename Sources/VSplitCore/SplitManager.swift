@@ -69,6 +69,8 @@ public final class SplitManager: ObservableObject {
     @Published public private(set) var stats: CompositorStats = .empty
     @Published public private(set) var hasScreenRecording: Bool = Permissions.hasScreenRecording
     @Published public private(set) var hasAccessibility: Bool = Permissions.hasAccessibility
+    /// Names of user apps currently trapped behind CanvasWindow on the parked physical monitor when Accessibility isn't granted.
+    @Published public private(set) var strandedWindowApps: [String] = []
     @Published public var config: VSplitConfig
 
     /// Optional factory provided by the UI layer to install a SwiftUI stats overlay on the CanvasWindow.
@@ -116,6 +118,9 @@ public final class SplitManager: ObservableObject {
     private var distributedObservers: [NSObjectProtocol] = []
     private var appObservers: [NSObjectProtocol] = []
     private var permissionTimer: Timer?
+    private var activeMonitorTimer: Timer?
+    private var lastMissionControlActive = false
+    private var lastStallRecoveryAt: Date = .distantPast
     private var isShutDown = false
 
     /// Offline preview-only initializer for SwiftUI previews and README screenshot generation.
@@ -166,6 +171,8 @@ public final class SplitManager: ObservableObject {
         firstFrameWatchdog?.cancel()
         permissionTimer?.invalidate()
         permissionTimer = nil
+        activeMonitorTimer?.invalidate()
+        activeMonitorTimer = nil
 
         let wnc = NSWorkspace.shared.notificationCenter
         for o in workspaceObservers { wnc.removeObserver(o) }
@@ -418,6 +425,7 @@ public final class SplitManager: ObservableObject {
         }
         trackedPhysicalID = nil
         trackedPhysicalUUID = nil
+        strandedWindowApps = []
         stats = .empty
 
         if clearStandby {
@@ -431,27 +439,37 @@ public final class SplitManager: ObservableObject {
         }
     }
 
-    /// Moves any standard application windows off the parked physical monitor onto their matching virtual panes.
+    /// Moves any application windows off the parked physical monitor onto their matching virtual panes.
     public func gatherWindows() {
         guard case .active(let info) = state else { return }
         WindowGather.migrateWindowsAsync(fromPhysical: info.physical.displayID, into: virtualDisplays.displays)
     }
 
-    /// One-click recovery: re-applies the active split arrangement, restores full physical display mode if shifted,
-    /// re-syncs the canvas window & cursor trackers, and flashes the active seams briefly.
-    public func realignDisplays() {
+    /// One-click recovery (also bound to ⌃⌥⇧R): re-applies the active split arrangement, restores full physical
+    /// display mode if shifted, re-syncs the canvas window & cursor trackers, rescues any stranded app windows,
+    /// optionally restarts ScreenCaptureKit streams, and flashes the active seams briefly.
+    public func realignDisplays(restartCapture: Bool = false) {
         guard !isSystemPaused, case .active(let info) = state else { return }
         let vds = virtualDisplays.displays
         guard !vds.isEmpty else { return }
-        Log.info("realign: manually re-enforcing topology and canvas for '\(info.physical.name)'")
+        Log.info("realign: re-enforcing topology and canvas for '\(info.physical.name)' (restartCapture=\(restartCapture))")
         suppressReconfigUntil = Date().addingTimeInterval(1.5)
         for vd in vds { vd.selectBestMode() }
         topology.applySplitArrangement(physical: info.physical, virtuals: vds)
-        canvasWindow?.syncToPhysicalScreen()
-        cursorGuard.refreshBounds()
-        cursorOverlay.refreshBounds()
+        if restartCapture {
+            captureRetryCount = 0
+            restartPipelineForActiveSession(info)
+        } else {
+            canvasWindow?.syncToPhysicalScreen()
+            cursorGuard.refreshBounds()
+            cursorOverlay.refreshBounds()
+            compositor?.forceRedraw()
+            compositor?.triggerSeamFlash()
+        }
         cursorGuard.rescueIfOnPhysical(initialActivation: false)
-        compositor?.triggerSeamFlash()
+        if Permissions.hasAccessibility {
+            WindowGather.migrateWindowsAsync(fromPhysical: info.physical.displayID, into: vds)
+        }
     }
 
     public func setAutoSplit(_ enabled: Bool, for display: PhysicalDisplay) {
@@ -569,9 +587,15 @@ public final class SplitManager: ObservableObject {
 
         state = .active(info)
         cursorGuard.start(physicalID: display.displayID, virtualIDs: info.virtualDisplayIDs)
+        startActiveMonitorTimer(gen: gen)
 
         if config.gatherWindowsOnActivate && Permissions.hasAccessibility {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.gatherWindows()
+            }
+            // Second pass catches slow apps (e.g. Electron/Chrome) finishing window relocation after topology change.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 guard let self, self.generation == gen else { return }
                 self.gatherWindows()
             }
@@ -671,12 +695,18 @@ public final class SplitManager: ObservableObject {
                 self.compositor?.triggerSeamFlash()
             }
         }
+        comp.onPipelineStall = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen, !self.isSystemPaused else { return }
+                guard Date().timeIntervalSince(self.lastStallRecoveryAt) > 5.0 else { return }
+                self.lastStallRecoveryAt = Date()
+                Log.warn("compositor reported repeated drawable timeouts; auto-recovering canvas and capture pipeline")
+                self.realignDisplays(restartCapture: true)
+            }
+        }
         self.compositor = comp
 
         let window = CanvasWindow(physicalDisplayID: display.displayID, compositor: comp)
-        window.onStrayMouseEvent = { [weak self] in
-            self?.cursorGuard.handleCanvasMouseEvent()
-        }
         self.canvasWindow = window
         updateCanvasOverlayAttachment()
         window.syncToPhysicalScreen()
@@ -761,6 +791,9 @@ public final class SplitManager: ObservableObject {
     private func stopCaptureAndCanvas() {
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = nil
+        activeMonitorTimer?.invalidate()
+        activeMonitorTimer = nil
+        lastMissionControlActive = false
         cursorGuard.stop()
         cursorOverlay.stop()
         for cap in captures { cap.stop() }
@@ -778,6 +811,96 @@ public final class SplitManager: ObservableObject {
         guard !virtualDisplays.displays.isEmpty else { return }
         if startCaptureAndCanvas(info: info, virtuals: virtualDisplays.displays, gen: gen) {
             cursorGuard.start(physicalID: info.physical.displayID, virtualIDs: info.virtualDisplayIDs)
+            startActiveMonitorTimer(gen: gen)
+        }
+    }
+
+    // MARK: - Continuous Stranded-Window & Mission Control Guard
+
+    private func startActiveMonitorTimer(gen: UInt64) {
+        activeMonitorTimer?.invalidate()
+        lastMissionControlActive = false
+        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.runActiveMonitorTick(expectedGen: gen)
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        activeMonitorTimer = t
+    }
+
+    private func runActiveMonitorTick(expectedGen: UInt64) {
+        guard generation == expectedGen, !isSystemPaused, case .active(let info) = state else { return }
+        let audit = WindowGather.auditPhysicalDisplay(info.physical.displayID)
+
+        // Pace Metal smoothly to VSync while Mission Control / App Exposé is active so non-VSync immediate
+        // presents never contend with Dock's Space-transition compositor animations.
+        compositor?.setTransientVSync(audit.missionControlActive)
+        if lastMissionControlActive && !audit.missionControlActive {
+            canvasWindow?.syncToPhysicalScreen()
+            cursorGuard.refreshBounds()
+            cursorOverlay.refreshBounds()
+            compositor?.forceRedraw()
+        }
+        lastMissionControlActive = audit.missionControlActive
+
+        // Don't move windows mid-Mission-Control animation; rescue them as soon as Mission Control exits.
+        guard !audit.missionControlActive else { return }
+
+        if audit.strandedApps.isEmpty {
+            if !strandedWindowApps.isEmpty { strandedWindowApps = [] }
+            return
+        }
+
+        if Permissions.hasAccessibility {
+            if !strandedWindowApps.isEmpty { strandedWindowApps = [] }
+            let pids = Set(audit.strandedApps.map(\.pid))
+            let paneIdx = preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs)
+            WindowGather.migrateWindowsAsync(
+                fromPhysical: info.physical.displayID,
+                into: virtualDisplays.displays,
+                onlyPIDs: pids,
+                preferredPaneIndex: paneIdx
+            )
+        } else {
+            let names = audit.strandedApps.map(\.name)
+            if strandedWindowApps != names {
+                strandedWindowApps = names
+            }
+        }
+    }
+
+    /// Returns the index of the virtual pane currently containing the mouse pointer (defaults to 0).
+    private func preferredPaneIndexUnderCursor(virtualIDs: [CGDirectDisplayID]) -> Int {
+        guard !virtualIDs.isEmpty else { return 0 }
+        let cocoa = NSEvent.mouseLocation
+        let primaryH = CGDisplayBounds(CGMainDisplayID()).height
+        let cg = CGPoint(x: cocoa.x, y: primaryH - cocoa.y)
+        for (idx, vid) in virtualIDs.enumerated() {
+            if CGDisplayBounds(vid).contains(cg) {
+                return idx
+            }
+        }
+        return 0
+    }
+
+    private func rescueActivatedOrLaunchedApp(pid: pid_t) {
+        guard !isSystemPaused, !lastMissionControlActive, case .active(let info) = state else { return }
+        guard pid != ProcessInfo.processInfo.processIdentifier else { return }
+        if Permissions.hasAccessibility {
+            let paneIdx = preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs)
+            WindowGather.migrateWindowsAsync(
+                fromPhysical: info.physical.displayID,
+                into: virtualDisplays.displays,
+                onlyPIDs: [pid],
+                preferredPaneIndex: paneIdx
+            )
+        } else {
+            let audit = WindowGather.auditPhysicalDisplay(info.physical.displayID)
+            let names = audit.strandedApps.map(\.name)
+            if strandedWindowApps != names {
+                strandedWindowApps = names
+            }
         }
     }
 
@@ -867,6 +990,45 @@ public final class SplitManager: ObservableObject {
         workspaceObservers.append(
             wnc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.handleResumeEvent(.sessionActive) }
+            }
+        )
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let pid = app?.processIdentifier ?? 0
+                guard pid != 0 else { return }
+                Task { @MainActor [weak self] in
+                    self?.rescueActivatedOrLaunchedApp(pid: pid)
+                }
+            }
+        )
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let pid = app?.processIdentifier ?? 0
+                guard pid != 0 else { return }
+                Task { @MainActor [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                        self?.rescueActivatedOrLaunchedApp(pid: pid)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.25) { [weak self] in
+                        self?.rescueActivatedOrLaunchedApp(pid: pid)
+                    }
+                }
+            }
+        )
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, case .active = self.state, !self.isSystemPaused else { return }
+                    self.canvasWindow?.syncToPhysicalScreen()
+                    self.cursorGuard.refreshBounds()
+                    self.cursorOverlay.refreshBounds()
+                    self.compositor?.forceRedraw()
+                    if let front = NSWorkspace.shared.frontmostApplication {
+                        self.rescueActivatedOrLaunchedApp(pid: front.processIdentifier)
+                    }
+                }
             }
         )
 
@@ -1017,8 +1179,11 @@ public final class SplitManager: ObservableObject {
         guard case .active(let info) = state else { return }
         Log.info("pausing split for \(reason.rawValue)")
 
-        // Stop capture streams, stop CursorGuard/CursorOverlay, and hide CanvasWindow so macOS Lock Screen,
+        // Stop capture streams, stop CursorGuard/CursorOverlay/monitor, and hide CanvasWindow so macOS Lock Screen,
         // Touch ID, Fast User Switching, and Screen Saver operate natively on the physical display with 0% GPU overhead.
+        activeMonitorTimer?.invalidate()
+        activeMonitorTimer = nil
+        lastMissionControlActive = false
         cursorGuard.stop()
         cursorOverlay.stop()
         for cap in captures { cap.stop() }
@@ -1148,6 +1313,10 @@ public final class SplitManager: ObservableObject {
                     }
                     if ax != self.hasAccessibility {
                         self.hasAccessibility = ax
+                        if ax, case .active = self.state {
+                            self.strandedWindowApps = []
+                            self.gatherWindows()
+                        }
                     }
                     if self.hasScreenRecording && self.hasAccessibility {
                         self.permissionTimer?.invalidate()

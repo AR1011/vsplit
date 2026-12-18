@@ -110,6 +110,8 @@ public final class CursorOverlayTracker {
     private var lastCursorSeed: Int32?
     private var lastShapeHash: Int?
     private var lastSystemVisible: Bool = true
+    private var lastMouseCocoa: NSPoint = NSPoint(x: -1e9, y: -1e9)
+    private var pollTickCount: UInt64 = 0
     private var lastProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
 
     private var shapeTimer: Timer?
@@ -140,14 +142,25 @@ public final class CursorOverlayTracker {
         self.lastCursorSeed = nil
         self.lastShapeHash = nil
         self.lastSystemVisible = true
+        self.lastMouseCocoa = NSPoint(x: -1e9, y: -1e9)
+        self.pollTickCount = 0
         refreshBounds()
         pollCursorShape(force: true)
         emitCurrentPosition(force: true)
 
-        // Attach to `.common` run-loop mode so cursor shape and visibility still update during drags and menu tracking.
-        let interval: TimeInterval = (CursorSeedBridge.currentSeed != nil) ? (1.0 / 30.0) : (1.0 / 10.0)
-        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            self?.pollCursorShape(force: false)
+        // Attach to `.common` run-loop mode at 60 Hz so live pointer tracking continues seamlessly even when
+        // Mission Control, Dock, Spotlight, or modal menus suppress `NSEvent` global monitors (zero GPU work when idle).
+        let shapeStride: UInt64 = (CursorSeedBridge.currentSeed != nil) ? 2 : 6
+        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.pollTickCount &+= 1
+            let loc = NSEvent.mouseLocation
+            if abs(loc.x - self.lastMouseCocoa.x) > 0.1 || abs(loc.y - self.lastMouseCocoa.y) > 0.1 {
+                self.emitCurrentPosition(force: false)
+            }
+            if self.pollTickCount % shapeStride == 0 {
+                self.pollCursorShape(force: false)
+            }
         }
         RunLoop.main.add(t, forMode: .common)
         shapeTimer = t
@@ -259,6 +272,7 @@ public final class CursorOverlayTracker {
     private func emitCurrentPosition(force: Bool) {
         guard !cachedVirtualBounds.isEmpty else { return }
         let cocoa = NSEvent.mouseLocation
+        lastMouseCocoa = cocoa
         let h = cachedPrimaryHeight > 0 ? cachedPrimaryHeight : CGDisplayBounds(CGMainDisplayID()).height
         let cgPoint = CGPoint(x: cocoa.x, y: h - cocoa.y)
         emitProjected(cgPoint: cgPoint, force: force)

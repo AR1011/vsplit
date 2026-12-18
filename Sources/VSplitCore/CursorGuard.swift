@@ -63,6 +63,8 @@ public final class CursorGuard {
 
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private var pollTimer: Timer?
+    private var lastCheckedCocoa: NSPoint = NSPoint(x: -1e9, y: -1e9)
     private var lastValidCGPoint: CGPoint?
     private var lastWarpNs: UInt64 = 0
     public var enabled: Bool = true
@@ -77,9 +79,11 @@ public final class CursorGuard {
         } else {
             let gm = globalMonitor
             let lm = localMonitor
+            let pt = pollTimer
             DispatchQueue.main.async {
                 if let gm { NSEvent.removeMonitor(gm) }
                 if let lm { NSEvent.removeMonitor(lm) }
+                pt?.invalidate()
             }
         }
     }
@@ -89,6 +93,7 @@ public final class CursorGuard {
         self.physicalID = physicalID
         self.virtualIDs = virtualIDs
         self.lastValidCGPoint = nil
+        self.lastCheckedCocoa = NSPoint(x: -1e9, y: -1e9)
         refreshBounds()
 
         // Immediately rescue cursor if it is currently on the physical monitor when split turns on.
@@ -102,17 +107,32 @@ public final class CursorGuard {
             self?.checkPointer()
             return event
         }
+        // Lightweight fallback poll catches pointer movement onto the parked display even when CanvasWindow is
+        // click-through (`ignoresMouseEvents = true`) or Mission Control suppresses NSEvent monitors.
+        let t = Timer(timeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let loc = NSEvent.mouseLocation
+            if abs(loc.x - self.lastCheckedCocoa.x) > 0.5 || abs(loc.y - self.lastCheckedCocoa.y) > 0.5 {
+                self.lastCheckedCocoa = loc
+                self.checkPointer()
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        pollTimer = t
     }
 
     public func stop() {
         if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
         if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
+        pollTimer?.invalidate()
+        pollTimer = nil
         physicalID = 0
         virtualIDs = []
         cachedPhysicalBounds = .zero
         cachedVirtualBounds = []
         cachedOtherValidBounds = []
         lastValidCGPoint = nil
+        lastCheckedCocoa = NSPoint(x: -1e9, y: -1e9)
     }
 
     /// Refreshes cached display rectangles after a display reconfiguration or topology change.

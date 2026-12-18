@@ -272,6 +272,21 @@ public struct MenuBarPanelView: View {
                 ActiveSplitCard(manager: manager, info: info)
                     .padding(.horizontal, 10)
                     .padding(.bottom, 10)
+
+                if !manager.hasAccessibility && !manager.strandedWindowApps.isEmpty {
+                    let previewNames = manager.strandedWindowApps.prefix(3).joined(separator: ", ")
+                    let suffix = manager.strandedWindowApps.count > 3 ? " +\(manager.strandedWindowApps.count - 3)" : ""
+                    PermissionWarningCard(
+                        title: "Windows hidden on physical display",
+                        detail: "\(previewNames)\(suffix) have windows behind the split canvas. Grant Accessibility so VSplit automatically brings them onto your split screens.",
+                        buttonTitle: "Enable Accessibility"
+                    ) {
+                        Permissions.requestAccessibility()
+                        Permissions.openAccessibilitySettings()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 10)
+                }
             }
 
             Divider().padding(.horizontal, 14)
@@ -451,12 +466,12 @@ private struct ActiveSplitCard: View {
                 .help("Move stray windows onto the split displays")
 
                 Button {
-                    manager.realignDisplays()
+                    manager.realignDisplays(restartCapture: true)
                 } label: {
                     Label("Re-align", systemImage: "arrow.triangle.2.circlepath")
                         .frame(maxWidth: .infinity)
                 }
-                .help("Re-enforce display order, full resolution, and seam alignment")
+                .help("Re-enforce display order, refresh capture streams, and rescue stranded windows (⌃⌥⇧R)")
 
                 Button {
                     manager.toggleStatsOverlay()

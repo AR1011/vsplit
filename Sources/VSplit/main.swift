@@ -16,15 +16,18 @@ final class GlobalHotKeys {
     private var refs: [EventHotKeyRef] = []
     private let onToggleSplit: () -> Void
     private let onToggleStats: () -> Void
+    private let onRealign: () -> Void
     private let onSelectLayout: (SplitLayout) -> Void
 
     init(
         onToggleSplit: @escaping () -> Void,
         onToggleStats: @escaping () -> Void,
+        onRealign: @escaping () -> Void,
         onSelectLayout: @escaping (SplitLayout) -> Void
     ) {
         self.onToggleSplit = onToggleSplit
         self.onToggleStats = onToggleStats
+        self.onRealign = onRealign
         self.onSelectLayout = onSelectLayout
         install()
     }
@@ -64,6 +67,7 @@ final class GlobalHotKeys {
                     case 4: me.onSelectLayout(.even2)
                     case 5: me.onSelectLayout(.even3)
                     case 6: me.onSelectLayout(.quad2x2)
+                    case 7: me.onRealign()
                     default: break
                     }
                 }
@@ -89,6 +93,7 @@ final class GlobalHotKeys {
             (4, kVK_ANSI_2, "Ctrl+Opt+Shift+2"),
             (5, kVK_ANSI_3, "Ctrl+Opt+Shift+3"),
             (6, kVK_ANSI_4, "Ctrl+Opt+Shift+4"),
+            (7, kVK_ANSI_R, "Ctrl+Opt+Shift+R"),
         ]
         for b in bindings {
             var ref: EventHotKeyRef?
@@ -161,6 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotKeys = GlobalHotKeys(
             onToggleSplit: { [weak self] in self?.manager.toggleSplit() },
             onToggleStats: { [weak self] in self?.manager.toggleStatsOverlay() },
+            onRealign: { [weak self] in self?.manager.realignDisplays(restartCapture: true) },
             onSelectLayout: { [weak self] layout in
                 guard let self else { return }
                 let target = self.manager.state.activeInfo?.physical ?? self.manager.selectedDisplay

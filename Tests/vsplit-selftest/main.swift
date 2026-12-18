@@ -384,5 +384,13 @@ runTest("UpdateChecker semver comparison and strict release URL validation") {
     check(UpdateChecker.validatedReleaseURL("https://github.com/other/repo/releases") == nil, "rejects other repo")
 }
 
+runTest("WindowGather detects stranded windows on parked physical display accurately") {
+    let phys = CGRect(x: 5120, y: 1440, width: 5120, height: 1440)
+    check(WindowGather.isWindowOnPhysical(CGRect(x: 5300, y: 1600, width: 1200, height: 800), physicalBounds: phys), "window inside physical detected")
+    check(!WindowGather.isWindowOnPhysical(CGRect(x: 100, y: 100, width: 1200, height: 800), physicalBounds: phys), "window on V0 ignored")
+    check(!WindowGather.isWindowOnPhysical(CGRect(x: 5200, y: 1500, width: 32, height: 32), physicalBounds: phys), "tiny tooltip/status window ignored")
+    check(WindowGather.isWindowOnPhysical(CGRect(x: 4900, y: 1500, width: 1000, height: 700), physicalBounds: phys), "mostly-overlapping window detected")
+}
+
 print("Result: \(passed) assertions passed, \(failures) failed.")
 exit(failures == 0 ? 0 : 1)

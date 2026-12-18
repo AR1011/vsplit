@@ -268,7 +268,7 @@ public struct SettingsRootView: View {
 
                 SettingsPermissionRow(
                     title: "Accessibility",
-                    detail: "Optional. Moves existing windows onto split panes automatically.",
+                    detail: "Recommended. Automatically rescues Finder, Chrome, and existing windows off the parked physical monitor.",
                     granted: manager.hasAccessibility
                 ) {
                     Permissions.requestAccessibility()
@@ -293,8 +293,8 @@ public struct SettingsRootView: View {
                     Text(err).font(.caption).foregroundStyle(.orange)
                 }
 
-                LabeledContent("Toggle Split / Stats HUD") {
-                    Text("⌃⌥⇧V  ·  ⌃⌥⇧S").monospaced()
+                LabeledContent("Toggle Split / Stats / Re-align") {
+                    Text("⌃⌥⇧V · ⌃⌥⇧S · ⌃⌥⇧R").monospaced()
                 }
                 LabeledContent("Quick Layouts (1 / 2 / 3 / 2×2)") {
                     Text("⌃⌥⇧1 – ⌃⌥⇧4").monospaced()
