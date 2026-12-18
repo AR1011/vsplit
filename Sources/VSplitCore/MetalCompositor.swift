@@ -14,6 +14,24 @@ public struct CompositorStats: Equatable, Sendable {
     public let resolutionPx: CGSize
     public let refreshRate: Double
 
+    public init(
+        compositeFPS: Double,
+        paneFPS: [Double],
+        medianLatencyMs: Double,
+        p95LatencyMs: Double,
+        droppedFrames: Int,
+        resolutionPx: CGSize,
+        refreshRate: Double
+    ) {
+        self.compositeFPS = compositeFPS
+        self.paneFPS = paneFPS
+        self.medianLatencyMs = medianLatencyMs
+        self.p95LatencyMs = p95LatencyMs
+        self.droppedFrames = droppedFrames
+        self.resolutionPx = resolutionPx
+        self.refreshRate = refreshRate
+    }
+
     public static let empty = CompositorStats(
         compositeFPS: 0,
         paneFPS: [],

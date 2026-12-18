@@ -33,6 +33,14 @@ let package = Package(
             path: "Sources/VSplit",
             swiftSettings: swift5Mode
         ),
+        // Offline README screenshot & diagram renderer (renders real VSplitUI views in dark & light modes).
+        .executableTarget(
+            name: "render-screenshots",
+            dependencies: ["VSplitCore", "VSplitUI"],
+            path: "scripts/render-screenshots",
+            exclude: ["render.sh"],
+            swiftSettings: swift5Mode
+        ),
         // Self-test executable (runs with Xcode Command Line Tools alone, no full Xcode/XCTest required).
         .executableTarget(
             name: "vsplit-selftest",

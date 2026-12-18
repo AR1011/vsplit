@@ -54,15 +54,22 @@ public final class SettingsWindowController {
     }
 }
 
-private struct SettingsRootView: View {
+public struct SettingsRootView: View {
     @ObservedObject var manager: SplitManager
-    @State private var launchAtLogin = Permissions.launchAtLoginEnabled
+    @State private var launchAtLogin: Bool
     @State private var loginItemError: String?
     @State private var customPaneCount: Int = 2
-    @State private var customSplit1: Double = 0.55
+    @State private var customSplit1: Double = 0.60
     @State private var customSplit2: Double = 0.50
+    private let previewMode: Bool
 
-    var body: some View {
+    public init(manager: SplitManager, previewLaunchAtLogin: Bool? = nil) {
+        self.manager = manager
+        self.previewMode = previewLaunchAtLogin != nil
+        _launchAtLogin = State(initialValue: previewLaunchAtLogin ?? Permissions.launchAtLoginEnabled)
+    }
+
+    public var body: some View {
         Form {
             // Displays & Hot-Plug Automation
             Section {
@@ -161,6 +168,7 @@ private struct SettingsRootView: View {
                 )) {
                     Text("Ultra-low latency Metal present")
                     Text("Presents frames without waiting for VSync (~4 ms vs ~14 ms). Turn off if you notice tearing.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
 
                 Toggle(isOn: Binding(
@@ -169,6 +177,7 @@ private struct SettingsRootView: View {
                 )) {
                     Text("10-bit wide color (Display P3)")
                     Text("Higher color precision for wide-gamut panels; uses slightly more GPU memory bandwidth.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
 
                 Toggle(isOn: Binding(
@@ -177,6 +186,7 @@ private struct SettingsRootView: View {
                 )) {
                     Text("Show subtle seam divider")
                     Text("Draws a thin 2 px dark hairline between virtual monitors.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
 
                 Toggle(isOn: Binding(
@@ -185,6 +195,7 @@ private struct SettingsRootView: View {
                 )) {
                     Text("Cursor guard")
                     Text("Prevents the pointer from drifting onto the parked physical display. Hold ⌃⌥⇧ to bypass.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
 
                 Toggle(isOn: Binding(
@@ -193,6 +204,7 @@ private struct SettingsRootView: View {
                 )) {
                     Text("Move existing windows into panes on activation")
                     Text("Requires Accessibility permission.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             } header: {
                 Text("Performance & Behavior")
@@ -257,9 +269,12 @@ private struct SettingsRootView: View {
             }
         }
         .formStyle(.grouped)
+        .toggleStyle(VSplitSwitch())
         .onAppear {
-            manager.refreshDisplays()
-            launchAtLogin = Permissions.launchAtLoginEnabled
+            if !previewMode {
+                manager.refreshDisplays()
+                launchAtLogin = Permissions.launchAtLoginEnabled
+            }
             let r = manager.config.customRatios
             if r.count == 3 {
                 customPaneCount = 3

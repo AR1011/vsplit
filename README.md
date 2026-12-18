@@ -2,6 +2,13 @@
 
 Turn a single ultrawide monitor over one Thunderbolt or HDMI cable into two or three independent macOS displays.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png">
+    <img src="docs/images/hero-light.png" width="900" alt="VSplit menu bar panel splitting a 57-inch 7680x2160 ultrawide monitor into two independent 4K virtual displays with the live stats HUD">
+  </picture>
+</p>
+
 VSplit creates native virtual displays via CoreGraphics (`CGVirtualDisplay`), captures each one in zero-copy unified GPU memory with `ScreenCaptureKit`, and composites them side by side onto your physical monitor in a single `Metal` render pass.
 
 Each split region behaves like its own real macOS monitor:
@@ -60,19 +67,23 @@ scripts/release.sh 0.1.0 --no-publish
 
 ## How it works
 
-```
-Physical Ultrawide (P)                   Virtual Displays (V0, V1 [, V2])
-┌───────────────────────────────────┐    ┌──────────────────┐ ┌──────────────────┐
-│  Borderless Metal Canvas Window   │    │  VSplit Left     │ │  VSplit Right    │
-│  (full-bleed CAMetalLayer on P)   │ ◄──│  CGVirtualDisplay│ │  CGVirtualDisplay│
-│  Single GPU pass, zero-copy BGRA  │    │  Native Spaces,  │ │  Native Spaces,  │
-│  1:1 pixel-aligned viewports      │    │  Menu Bar & Dock │ │  Menu Bar & Dock │
-└───────────────────────────────────┘    └──────────────────┘ └──────────────────┘
-   Parked diagonally off-corner            ▲  ScreenCaptureKit (IOSurface)
-   + Cursor Guard                          └─── zero-copy CVMetalTextureCache
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.png">
+    <img src="docs/images/how-it-works-light.png" width="900" alt="VSplit pipeline: CGVirtualDisplay creates independent monitors, ScreenCaptureKit captures zero-copy IOSurfaces, and Metal composites them in one pass onto the physical ultrawide">
+  </picture>
+</p>
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for pipeline details, topology math, and hot-plug recovery.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for pipeline details, topology math, lock screen handling, and hot-plug recovery.
+
+## Settings
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png">
+    <img src="docs/images/settings-light.png" width="480" alt="VSplit Settings window with per-display auto-split rules, custom ratio slider, Metal performance toggles, and permissions">
+  </picture>
+</p>
 
 ## CLI & diagnostics
 

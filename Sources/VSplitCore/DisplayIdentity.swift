@@ -21,6 +21,40 @@ public struct PhysicalDisplay: Identifiable, Equatable, Sendable {
     public let refreshRate: Double
     public let sizeInMillimeters: CGSize
 
+    public init(
+        displayID: CGDirectDisplayID,
+        uuid: String,
+        name: String,
+        vendorID: UInt32,
+        modelID: UInt32,
+        serialNumber: UInt32,
+        isBuiltIn: Bool,
+        bounds: CGRect,
+        pointWidth: Int,
+        pointHeight: Int,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        backingScale: Int,
+        refreshRate: Double,
+        sizeInMillimeters: CGSize
+    ) {
+        self.displayID = displayID
+        self.uuid = uuid
+        self.name = name
+        self.vendorID = vendorID
+        self.modelID = modelID
+        self.serialNumber = serialNumber
+        self.isBuiltIn = isBuiltIn
+        self.bounds = bounds
+        self.pointWidth = pointWidth
+        self.pointHeight = pointHeight
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.backingScale = backingScale
+        self.refreshRate = refreshRate
+        self.sizeInMillimeters = sizeInMillimeters
+    }
+
     public var id: String { uuid }
 
     public var aspectRatio: Double {

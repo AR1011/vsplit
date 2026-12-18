@@ -11,6 +11,20 @@ public struct ActiveSplitInfo: Equatable, Sendable {
     public let panes: [SplitPaneSpec]
     public let virtualDisplayIDs: [CGDirectDisplayID]
     public let startedAt: Date
+
+    public init(
+        physical: PhysicalDisplay,
+        layout: SplitLayout,
+        panes: [SplitPaneSpec],
+        virtualDisplayIDs: [CGDirectDisplayID],
+        startedAt: Date
+    ) {
+        self.physical = physical
+        self.layout = layout
+        self.panes = panes
+        self.virtualDisplayIDs = virtualDisplayIDs
+        self.startedAt = startedAt
+    }
 }
 
 /// High-level lifecycle state of VSplit.
@@ -103,6 +117,27 @@ public final class SplitManager: ObservableObject {
     private var permissionTimer: Timer?
     private var isShutDown = false
 
+    /// Offline preview-only initializer for SwiftUI previews and README screenshot generation.
+    /// Does not register system callbacks, read disk config, or query hardware displays.
+    public init(
+        previewDisplays: [PhysicalDisplay],
+        selectedUUID: String?,
+        state: SplitState,
+        stats: CompositorStats,
+        config: VSplitConfig = VSplitConfig(),
+        hasScreenRecording: Bool = true,
+        hasAccessibility: Bool = true
+    ) {
+        self.config = config
+        self.isShutDown = true
+        self.physicalDisplays = previewDisplays
+        self.selectedDisplayUUID = selectedUUID ?? previewDisplays.first?.uuid
+        self.state = state
+        self.stats = stats
+        self.hasScreenRecording = hasScreenRecording
+        self.hasAccessibility = hasAccessibility
+    }
+
     public init(config: VSplitConfig = VSplitConfig.load()) {
         self.config = config
         self.cursorGuard.enabled = config.cursorGuardEnabled
@@ -162,6 +197,7 @@ public final class SplitManager: ObservableObject {
 
     /// Refreshes connected physical displays and permission state.
     public func refreshDisplays() {
+        guard !isShutDown else { return }
         hasScreenRecording = Permissions.hasScreenRecording
         hasAccessibility = Permissions.hasAccessibility
         updatePermissionWatcher()
