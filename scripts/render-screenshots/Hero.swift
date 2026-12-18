@@ -59,31 +59,14 @@ private struct UltrawideShowcaseCard: View {
     let scheme: Scheme
 
     var body: some View {
-        VStack(spacing: 14) {
-            // Monitor bezel containing two clearly independent macOS Spaces
+        VStack(spacing: 0) {
+            // Ultra-thin bezel screen area (slim top, left, and right edges)
             ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: scheme == .dark
-                                ? [Color(white: 0.24), Color(white: 0.15)]
-                                : [Color(white: 0.86), Color(white: 0.76)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.20 : 0.18), lineWidth: 1)
-                    )
-
-                // Dark inner screen cavity
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(red: 0.05, green: 0.06, blue: 0.09))
-                    .padding(7)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color(red: 0.04, green: 0.05, blue: 0.08))
 
                 // Two independent virtual displays side by side
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     virtualDesktop(
                         label: "VSplit Left",
                         res: "3840 × 2160 · Space 1",
@@ -97,11 +80,13 @@ private struct UltrawideShowcaseCard: View {
                         kind: .browser
                     )
                 }
-                .padding(11)
+                .padding(3)
             }
-            .frame(width: 636, height: 224)
+            .frame(width: 658, height: 236)
+            .padding(.top, 6)
+            .padding(.horizontal, 6)
 
-            // Stand + single Thunderbolt cable pill
+            // Slim bottom chin with single Thunderbolt cable badge
             HStack(spacing: 12) {
                 HStack(spacing: 6) {
                     Image(systemName: "bolt.horizontal.fill")
@@ -121,14 +106,16 @@ private struct UltrawideShowcaseCard: View {
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
+            .padding(.horizontal, 14)
+            .padding(.top, 11)
+            .padding(.bottom, 12)
         }
-        .padding(18)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(scheme.windowBackground.opacity(0.94))
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(scheme.windowBackground.opacity(0.95))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
                 )
         )
     }
