@@ -390,6 +390,8 @@ runTest("WindowGather detects stranded windows on parked physical display accura
     check(!WindowGather.isWindowOnPhysical(CGRect(x: 100, y: 100, width: 1200, height: 800), physicalBounds: phys), "window on V0 ignored")
     check(!WindowGather.isWindowOnPhysical(CGRect(x: 5200, y: 1500, width: 32, height: 32), physicalBounds: phys), "tiny tooltip/status window ignored")
     check(WindowGather.isWindowOnPhysical(CGRect(x: 4900, y: 1500, width: 1000, height: 700), physicalBounds: phys), "mostly-overlapping window detected")
+    check(WindowGather.isDesktopBackdrop(appName: "Finder", role: "AXWindow", subrole: "", title: "", frame: phys, physicalBounds: phys), "Finder full-display backdrop skipped")
+    check(!WindowGather.isDesktopBackdrop(appName: "Finder", role: "AXWindow", subrole: "AXStandardWindow", title: "Documents", frame: CGRect(x: 5300, y: 1600, width: 900, height: 600), physicalBounds: phys), "real Finder window rescued")
 }
 
 print("Result: \(passed) assertions passed, \(failures) failed.")

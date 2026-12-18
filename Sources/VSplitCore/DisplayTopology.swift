@@ -132,6 +132,55 @@ public final class DisplayTopology {
         }
     }
 
+    /// Briefly mirrors `physical` onto `primaryVirtual` (making `primaryVirtual` the mirror master) BEFORE parking
+    /// `physical`. This causes macOS WindowServer to natively evacuate 100% of pre-existing Desktop Spaces,
+    /// Full-Screen app Spaces, and open windows (Finder, Chrome, Arc, etc.) from `physical` onto `primaryVirtual`
+    /// with full native `CGSSpace` ownership — requiring zero Accessibility permission.
+    /// Follow up ~0.35s later with `applySplitArrangement`, which atomically un-mirrors `physical` and restores its
+    /// full saved ultrawide display mode, leaving `physical` with a single fresh, empty Space behind `CanvasWindow`.
+    @discardableResult
+    public func beginSpaceEvacuation(physical: PhysicalDisplay, onto primaryVirtual: VirtualDisplay) -> Bool {
+        guard savedPhysicalMode != nil else { return false }
+
+        var activeIDs = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(UInt32(activeIDs.count), &activeIDs, &count)
+
+        let isNewMonitor = (savedPhysicalUUID != physical.uuid)
+        if isNewMonitor {
+            savedPhysicalOrigin = physical.bounds.origin
+            savedPhysicalUUID = physical.uuid
+            savedOtherOrigins.removeAll()
+        }
+
+        var hasOtherPhysical = false
+        for id in activeIDs.prefix(Int(count)) {
+            if id == physical.displayID || id == primaryVirtual.displayID { continue }
+            if DisplayEnumerator.isVSplitVirtual(id) { continue }
+            if CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay { continue }
+            hasOtherPhysical = true
+            if isNewMonitor || savedOtherOrigins[id] == nil {
+                savedOtherOrigins[id] = CGDisplayBounds(id).origin
+            }
+        }
+
+        var cfg: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&cfg) == .success else { return false }
+        if CGDisplayMirrorsDisplay(primaryVirtual.displayID) != kCGNullDirectDisplay {
+            CGConfigureDisplayMirrorOfDisplay(cfg, primaryVirtual.displayID, kCGNullDirectDisplay)
+        }
+        let targetOrigin = hasOtherPhysical ? (savedPhysicalOrigin ?? physical.bounds.origin) : .zero
+        CGConfigureDisplayOrigin(cfg, primaryVirtual.displayID, Int32(targetOrigin.x.rounded()), Int32(targetOrigin.y.rounded()))
+        CGConfigureDisplayMirrorOfDisplay(cfg, physical.displayID, primaryVirtual.displayID)
+        let st = CGCompleteDisplayConfiguration(cfg, .forSession)
+        if st == .success {
+            Log.info("topology: evacuating pre-existing Spaces/windows from physical \(physical.displayID) -> '\(primaryVirtual.spec.name)' (\(primaryVirtual.displayID))")
+            return true
+        }
+        Log.warn("topology: space evacuation mirror step failed (err \(st.rawValue)); falling back to direct arrangement")
+        return false
+    }
+
     /// Arranges the virtual displays to replace `physical` in global display space, and parks `physical`
     /// at a corner-touching coordinate. Records the pre-split layout once per physical monitor UUID so layout
     /// switches (e.g. 50/50 -> 60/40) preserve the true original origins.
@@ -194,8 +243,9 @@ public final class DisplayTopology {
         }
 
         // Explicitly un-mirror BOTH the physical display and all virtual displays (macOS can auto-mirror
-        // a newly attached virtual display onto the physical monitor, shrinking it to 1/3 width).
-        if CGDisplayMirrorsDisplay(physical.displayID) != kCGNullDirectDisplay {
+        // a newly attached virtual display onto the physical monitor, or we may have just completed Space evacuation).
+        let physicalWasMirrored = CGDisplayMirrorsDisplay(physical.displayID) != kCGNullDirectDisplay
+        if physicalWasMirrored {
             CGConfigureDisplayMirrorOfDisplay(cfg, physical.displayID, kCGNullDirectDisplay)
         }
         for vd in virtuals {
@@ -204,13 +254,19 @@ public final class DisplayTopology {
             }
         }
 
-        // If macOS downgraded the physical monitor's resolution (e.g. to match a 1/3-width virtual display),
-        // restore its saved full ultrawide display mode in the same atomic transaction.
-        if let savedMode = savedPhysicalMode,
-           let curMode = CGDisplayCopyDisplayMode(physical.displayID),
-           (curMode.width != savedMode.width || curMode.height != savedMode.height || curMode.pixelWidth != savedMode.pixelWidth) {
-            Log.warn("topology: physical display \(physical.displayID) mode shifted to \(curMode.width)x\(curMode.height) (\(curMode.pixelWidth)px); restoring \(savedMode.width)x\(savedMode.height) (\(savedMode.pixelWidth)px)")
-            CGConfigureDisplayWithDisplayMode(cfg, physical.displayID, savedMode, nil)
+        // Unconditionally restore the saved full ultrawide display mode if physical was mirrored or shifted.
+        if let savedMode = savedPhysicalMode {
+            let curMode = CGDisplayCopyDisplayMode(physical.displayID)
+            let modeDiffers = curMode == nil
+                || curMode!.width != savedMode.width
+                || curMode!.height != savedMode.height
+                || curMode!.pixelWidth != savedMode.pixelWidth
+            if physicalWasMirrored || modeDiffers {
+                if !physicalWasMirrored, let curMode {
+                    Log.warn("topology: physical display \(physical.displayID) mode shifted to \(curMode.width)x\(curMode.height) (\(curMode.pixelWidth)px); restoring \(savedMode.width)x\(savedMode.height) (\(savedMode.pixelWidth)px)")
+                }
+                CGConfigureDisplayWithDisplayMode(cfg, physical.displayID, savedMode, nil)
+            }
         }
 
         for (vd, origin) in zip(virtuals, arrangement.virtualOrigins) {
@@ -387,6 +443,24 @@ public enum WindowGather {
         return physicalBounds.contains(CGPoint(x: frame.midX, y: frame.midY))
     }
 
+    /// Returns true for Finder's non-movable desktop backdrop window covering the full display bounds.
+    public static func isDesktopBackdrop(
+        appName: String,
+        role: String,
+        subrole: String,
+        title: String,
+        frame: CGRect,
+        physicalBounds: CGRect
+    ) -> Bool {
+        if role == "AXScrollArea" || role == "AXDesktop" { return true }
+        if appName == "Finder" && subrole.isEmpty && title.isEmpty
+            && abs(frame.width - physicalBounds.width) < 4
+            && abs(frame.height - physicalBounds.height) < 4 {
+            return true
+        }
+        return false
+    }
+
     /// Fast (<0.3 ms), zero-Accessibility single-pass audit of WindowServer's on-screen window list:
     /// 1. Detects real application windows trapped behind CanvasWindow on `physicalID`.
     /// 2. Detects whether Mission Control / App Exposé is currently active on screen.
@@ -403,13 +477,15 @@ public enum WindowGather {
 
         for w in list {
             let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+            let name = (w[kCGWindowName as String] as? String) ?? ""
             let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
             guard let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: boundsDict) else {
                 continue
             }
 
-            if owner == "Dock" && layer >= 18 && rect.width >= 600 && rect.height >= 400 {
+            if owner == "Dock" && ((layer >= 17 && layer <= 25 && rect.width >= 500 && rect.height >= 300)
+                                   || name == "Mission Control" || name == "Spaces") {
                 missionControl = true
                 continue
             }
@@ -422,6 +498,11 @@ public enum WindowGather {
             guard pid != myPID, !ignoredSystemOwners.contains(owner) else { continue }
             let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
             guard alpha > 0.01 else { continue }
+            if owner == "Finder" && name.isEmpty
+                && abs(rect.width - physBounds.width) < 4
+                && abs(rect.height - physBounds.height) < 4 {
+                continue
+            }
 
             if isWindowOnPhysical(rect, physicalBounds: physBounds), !seenPIDs.contains(pid) {
                 seenPIDs.insert(pid)
@@ -541,18 +622,34 @@ public enum WindowGather {
                   let windows = rawWindows as? [AXUIElement] else { continue }
 
             for window in windows {
+                let role = stringAttr(window, kAXRoleAttribute) ?? ""
                 let subrole = stringAttr(window, kAXSubroleAttribute) ?? ""
+                let title = stringAttr(window, kAXTitleAttribute) ?? ""
                 guard allowedSubroles.contains(subrole),
                       !boolAttr(window, kAXMinimizedAttribute),
                       let pos = pointAttr(window),
                       let size = sizeAttr(window) else { continue }
 
                 let frame = CGRect(origin: pos, size: size)
+                guard !isDesktopBackdrop(
+                    appName: app.name,
+                    role: role,
+                    subrole: subrole,
+                    title: title,
+                    frame: frame,
+                    physicalBounds: physBounds
+                ) else { continue }
                 guard isWindowOnPhysical(frame, physicalBounds: physBounds) else { continue }
 
-                // Exit Full-Screen on the hidden parked physical display first; macOS ignores position updates while full-screen.
+                // Exit Full-Screen on the hidden parked physical display first; try AXFullScreen attribute,
+                // then fall back to pressing the window's Full-Screen button (required for Chromium/Electron apps).
                 if boolAttr(window, "AXFullScreen") {
-                    if AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse) == .success {
+                    var exited = AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse) == .success
+                    if !exited, let fsBtn = attr(window, kAXFullScreenButtonAttribute),
+                       CFGetTypeID(fsBtn) == AXUIElementGetTypeID() {
+                        exited = AXUIElementPerformAction(fsBtn as! AXUIElement, kAXPressAction as CFString) == .success
+                    }
+                    if exited {
                         exitedFullScreenPIDs.insert(app.pid)
                         Log.info("window gather: exiting full-screen for '\(app.name)' trapped on parked physical display")
                     }
@@ -603,7 +700,15 @@ public enum WindowGather {
                 let err = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
                 if newSize != size { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal) }
 
-                if err == .success {
+                // Verify the window actually left the parked physical display; if WindowServer pinned it to P's Space,
+                // invoke the app's native "Window -> Move to <Display>" menu item to transfer CGSSpace ownership cleanly.
+                var relocated = (err == .success)
+                if relocated, let afterPos = pointAttr(window),
+                   isWindowOnPhysical(CGRect(origin: afterPos, size: newSize), physicalBounds: physBounds) {
+                    relocated = triggerMoveToDisplayMenu(axApp: axApp, displayName: target.name)
+                }
+
+                if relocated {
                     if preferredPaneIndex != nil {
                         AXUIElementPerformAction(window, kAXRaiseAction as CFString)
                     }
@@ -617,6 +722,28 @@ public enum WindowGather {
             Log.info("window gather: migrated \(moved) window(s) off physical display \(physicalID)")
         }
         return MigrationResult(moved: moved, exitedFullScreenPIDs: exitedFullScreenPIDs)
+    }
+
+    /// Searches the app's `Window` menu for macOS's native `Move to <displayName>` item and triggers it.
+    private static func triggerMoveToDisplayMenu(axApp: AXUIElement, displayName: String) -> Bool {
+        guard let bar = attr(axApp, kAXMenuBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID() else { return false }
+        guard let topItems = attr(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement] else { return false }
+        let targetSuffix = displayName.lowercased()
+        for top in topItems {
+            let topTitle = (stringAttr(top, kAXTitleAttribute) ?? "").lowercased()
+            guard topTitle == "window" else { continue }
+            guard let menus = attr(top, kAXChildrenAttribute) as? [AXUIElement], let menu = menus.first,
+                  let items = attr(menu, kAXChildrenAttribute) as? [AXUIElement] else { continue }
+            for item in items {
+                let itemTitle = (stringAttr(item, kAXTitleAttribute) ?? "").lowercased()
+                if itemTitle.contains(targetSuffix) && itemTitle.contains("move") {
+                    if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private static func usableArea(_ id: CGDirectDisplayID) -> CGRect {

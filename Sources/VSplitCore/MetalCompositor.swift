@@ -88,6 +88,8 @@ public final class MetalCompositor {
     private var renderedSeq: UInt64 = 0
     private var lastRenderStartSec: Double = 0
     private var renderScheduled = false
+    private var inFlightGPUCount = 0
+    private let maxInFlightGPU = 2
     private var displaySyncEnabled: Bool
     private var transientVSync = false
     private var consecutiveDrawableTimeouts = 0
@@ -217,6 +219,7 @@ public final class MetalCompositor {
         cursorProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
         flashStartSec = 0
         renderScheduled = false
+        inFlightGPUCount = 0
         transientVSync = false
         consecutiveDrawableTimeouts = 0
         onStats = nil
@@ -402,14 +405,15 @@ public final class MetalCompositor {
     }
 
     /// Must be called with `lock` held. Always uses fresh `CACurrentMediaTime()` so thread preemption never adds
-    /// negative-elapsed delay, and paces VSync / cursor-only draws cleanly to display refresh.
+    /// negative-elapsed delay, respects in-flight GPU backpressure (preventing Mission Control / blur GPU stalls),
+    /// and paces draws cleanly without overshooting display refresh.
     private func scheduleDelayLocked(cursorOnly: Bool) -> Double? {
-        guard !renderScheduled else { return nil }
+        guard !renderScheduled, inFlightGPUCount < maxInFlightGPU else { return nil }
         renderScheduled = true
         let now = CACurrentMediaTime()
         let elapsed = max(0, now - lastRenderStartSec)
         let syncPaced = displaySyncEnabled || transientVSync
-        let targetFactor: Double = (syncPaced || cursorOnly) ? 0.95 : 0.72
+        let targetFactor: Double = (syncPaced || cursorOnly) ? 0.96 : 0.92
         let minInterval = targetFactor / refreshRate
         if elapsed >= minInterval {
             return 0
@@ -534,7 +538,7 @@ public final class MetalCompositor {
     private func renderFrame() {
         let now = CACurrentMediaTime()
         lock.lock()
-        if stopped {
+        if stopped || inFlightGPUCount >= maxInFlightGPU {
             renderScheduled = false
             lock.unlock()
             return
@@ -744,10 +748,23 @@ public final class MetalCompositor {
             self.lock.unlock()
         }
 
+        lock.lock()
+        inFlightGPUCount += 1
+        lock.unlock()
+
         cmd.present(drawable)
-        cmd.addCompletedHandler { _ in
+        cmd.addCompletedHandler { [weak self] _ in
             _ = retainedBuffers
             _ = retainedFallback
+            guard let self else { return }
+            self.lock.lock()
+            if self.inFlightGPUCount > 0 { self.inFlightGPUCount -= 1 }
+            let hasPending = !self.stopped && (self.submittedSeq != self.renderedSeq || self.flashStartSec > 0)
+            let delay = hasPending ? self.scheduleDelayLocked(cursorOnly: false) : nil
+            self.lock.unlock()
+            if let delay {
+                self.scheduleRender(after: delay)
+            }
         }
         cmd.commit()
 
