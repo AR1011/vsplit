@@ -103,6 +103,7 @@ public final class CanvasWindow: NSPanel {
 private final class CanvasHostView: NSView {
     private let metalLayer: CAMetalLayer
     private var trackingArea: NSTrackingArea?
+    private var liveScale: CGFloat?
     var onStrayMouseEvent: (() -> Void)?
 
     init(frame: NSRect, metalLayer: CAMetalLayer) {
@@ -111,6 +112,7 @@ private final class CanvasHostView: NSView {
         // Use the CAMetalLayer directly as this view's backing layer (not a sublayer) so WindowServer can
         // promote the full-bleed canvas to Direct-to-Display scanout with zero extra compositor copy.
         wantsLayer = true
+        layerContentsRedrawPolicy = .never
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
@@ -120,20 +122,21 @@ private final class CanvasHostView: NSView {
     }
 
     func updateScale(_ scale: CGFloat) {
+        let clamped = max(1, scale)
+        liveScale = clamped
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        metalLayer.contentsScale = max(1, scale)
+        metalLayer.contentsScale = clamped
         CATransaction.commit()
     }
 
     override func layout() {
         super.layout()
-        if let s = window?.backingScaleFactor {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            metalLayer.contentsScale = s
-            CATransaction.commit()
-        }
+        let scale = liveScale ?? window?.backingScaleFactor ?? 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.contentsScale = scale
+        CATransaction.commit()
     }
 
     override func updateTrackingAreas() {

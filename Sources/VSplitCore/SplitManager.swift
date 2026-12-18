@@ -142,6 +142,9 @@ public final class SplitManager: ObservableObject {
     public init(config: VSplitConfig = VSplitConfig.load()) {
         self.config = config
         self.cursorGuard.enabled = config.cursorGuardEnabled
+        self.cursorGuard.onWarp = { [weak self] warpedPoint in
+            self?.cursorOverlay.refreshPosition(explicitCGPoint: warpedPoint)
+        }
         refreshDisplays()
         registerSystemObservers()
         updatePermissionWatcher()
@@ -269,11 +272,13 @@ public final class SplitManager: ObservableObject {
 
     /// Activates virtual-display splitting on `display` with `layout`.
     /// Pass `force: true` when recovering from dead virtual displays or display mode changes.
+    /// Pass `modeChanged: true` when the user intentionally changed the physical monitor's resolution/refresh rate.
     public func activate(
         display: PhysicalDisplay,
         layout: SplitLayout,
         saveProfile: Bool = true,
-        force: Bool = false
+        force: Bool = false,
+        modeChanged: Bool = false
     ) {
         guard layout.isSplit else {
             deactivate(restoreOrigin: true, clearStandby: true)
@@ -289,17 +294,42 @@ public final class SplitManager: ObservableObject {
             return
         }
 
-        // Skip redundant rebuild only when geometry, refresh rate, and layout all match and `force == false`.
+        // Skip redundant rebuild only when geometry, native panel cap, refresh rate, and layout all match and `force == false`.
         if !force, case .active(let info) = state,
            info.physical.displayID == display.displayID,
            info.physical.pixelWidth == display.pixelWidth,
            info.physical.pixelHeight == display.pixelHeight,
+           info.physical.nativePixelWidth == display.nativePixelWidth,
+           info.physical.nativePixelHeight == display.nativePixelHeight,
            info.physical.pointWidth == display.pointWidth,
            info.physical.pointHeight == display.pointHeight,
            info.physical.backingScale == display.backingScale,
            abs(info.physical.refreshRate - display.refreshRate) < 1.0,
            info.layout == layout {
             Log.info("activate: already active on '\(display.name)' with \(layout.shortTitle)")
+            return
+        }
+
+        let targetCanvasPxW = config.matchNativePanelPixels
+            ? min(display.pixelWidth, display.nativePixelWidth)
+            : display.pixelWidth
+        let targetCanvasPxH = config.matchNativePanelPixels
+            ? min(display.pixelHeight, display.nativePixelHeight)
+            : display.pixelHeight
+
+        // Validate layout feasibility BEFORE tearing down any existing session or persisting the profile.
+        let specs = SplitPlanner.plan(
+            pointWidth: display.pointWidth,
+            pointHeight: display.pointHeight,
+            canvasPixelWidth: targetCanvasPxW,
+            canvasPixelHeight: targetCanvasPxH,
+            scale: display.backingScale,
+            refreshRate: display.refreshRate,
+            physicalSizeMM: display.sizeInMillimeters,
+            layout: layout
+        )
+        guard specs.count >= 2 else {
+            state = .error("Display \(display.name) is too small for \(layout.shortTitle).")
             return
         }
 
@@ -322,28 +352,6 @@ public final class SplitManager: ObservableObject {
             config.save()
         }
 
-        let targetCanvasPxW = config.matchNativePanelPixels
-            ? min(display.pixelWidth, display.nativePixelWidth)
-            : display.pixelWidth
-        let targetCanvasPxH = config.matchNativePanelPixels
-            ? min(display.pixelHeight, display.nativePixelHeight)
-            : display.pixelHeight
-
-        let specs = SplitPlanner.plan(
-            pointWidth: display.pointWidth,
-            pointHeight: display.pointHeight,
-            canvasPixelWidth: targetCanvasPxW,
-            canvasPixelHeight: targetCanvasPxH,
-            scale: display.backingScale,
-            refreshRate: display.refreshRate,
-            physicalSizeMM: display.sizeInMillimeters,
-            layout: layout
-        )
-        guard specs.count >= 2 else {
-            state = .error("Display \(display.name) is too small for \(layout.shortTitle).")
-            return
-        }
-
         generation &+= 1
         let gen = generation
         captureRetryCount = 0
@@ -356,7 +364,7 @@ public final class SplitManager: ObservableObject {
 
         // Snapshot the physical monitor's full mode BEFORE creating virtual displays so we can detect and
         // repair any macOS auto-mirroring or mode downgrade (e.g. when creating 3 virtual displays).
-        topology.capturePhysicalModeIfNeeded(for: display)
+        topology.capturePhysicalModeIfNeeded(for: display, updateExisting: modeChanged)
 
         // Ensure WindowServer is awake while reconfiguring displays, and release the assertion promptly.
         var wakeID: IOPMAssertionID = 0
@@ -491,14 +499,15 @@ public final class SplitManager: ObservableObject {
         if old.showStatsOverlay != config.showStatsOverlay {
             updateCanvasOverlayAttachment()
         }
-        if (old.tenBitColor != config.tenBitColor
-            || old.lowLatencyCursor != config.lowLatencyCursor
+        if (old.matchNativePanelPixels != config.matchNativePanelPixels
+            || old.tenBitColor != config.tenBitColor),
+           case .active(let info) = state, !isSystemPaused {
+            // Rebuilding virtual displays ensures native pixel cap and wide-gamut Display P3 primaries update cleanly.
+            activate(display: info.physical, layout: info.layout, saveProfile: false, force: true)
+        } else if (old.lowLatencyCursor != config.lowLatencyCursor
             || old.directColorScanout != config.directColorScanout),
            case .active(let info) = state, !isSystemPaused {
             restartPipelineForActiveSession(info)
-        } else if old.matchNativePanelPixels != config.matchNativePanelPixels,
-                  case .active(let info) = state, !isSystemPaused {
-            activate(display: info.physical, layout: info.layout, saveProfile: false, force: true)
         }
     }
 
@@ -624,7 +633,9 @@ public final class SplitManager: ObservableObject {
             // WindowServer skips full-screen color-matching shaders.
             layerColorSpace = physColorSpace
         } else {
-            layerColorSpace = physColorSpace.name != nil ? physColorSpace : CGColorSpace(name: canonicalName)
+            // Color-matched mode: tag CAMetalLayer with the exact canonical color space that ScreenCaptureKit outputs
+            // (`canonicalName`), so WindowServer converts accurately to the monitor's calibrated ICC profile.
+            layerColorSpace = CGColorSpace(name: canonicalName)
         }
 
         let canvasW = info.panes.map { $0.canvasRectPx.maxX }.max() ?? CGFloat(display.pixelWidth)
@@ -660,7 +671,6 @@ public final class SplitManager: ObservableObject {
                 self.compositor?.triggerSeamFlash()
             }
         }
-        comp.clearToBlack()
         self.compositor = comp
 
         let window = CanvasWindow(physicalDisplayID: display.displayID, compositor: comp)
@@ -670,6 +680,7 @@ public final class SplitManager: ObservableObject {
         self.canvasWindow = window
         updateCanvasOverlayAttachment()
         window.syncToPhysicalScreen()
+        comp.clearToBlack()
 
         // First-frame watchdog: prevents ever trapping a clamshell user behind a blank CanvasWindow if SCK fails.
         firstFrameWatchdog?.cancel()
@@ -921,6 +932,7 @@ public final class SplitManager: ObservableObject {
             if case .active = state, !isSystemPaused {
                 canvasWindow?.syncToPhysicalScreen()
                 cursorGuard.refreshBounds()
+                cursorOverlay.refreshBounds()
             }
             return
         }
@@ -951,18 +963,21 @@ public final class SplitManager: ObservableObject {
             }
             if updated.pixelWidth != info.physical.pixelWidth
                 || updated.pixelHeight != info.physical.pixelHeight
+                || updated.nativePixelWidth != info.physical.nativePixelWidth
+                || updated.nativePixelHeight != info.physical.nativePixelHeight
                 || updated.pointWidth != info.physical.pointWidth
                 || updated.pointHeight != info.physical.pointHeight
                 || updated.backingScale != info.physical.backingScale
                 || abs(updated.refreshRate - info.physical.refreshRate) >= 1.5 {
                 Log.info("physical monitor '\(updated.name)' mode changed (\(updated.resolutionSummary)); rebuilding split")
-                activate(display: updated, layout: info.layout, saveProfile: false, force: true)
+                activate(display: updated, layout: info.layout, saveProfile: false, force: true, modeChanged: true)
             } else {
                 // Closing/opening the MacBook lid triggers a settled display change without changing the ultrawide's
                 // resolution — verify virtual displays are still strictly left-to-right and repair immediately if swapped.
                 verifyAndRepairVirtualOrder(reason: "settled display change")
                 canvasWindow?.syncToPhysicalScreen()
                 cursorGuard.refreshBounds()
+                cursorOverlay.refreshBounds()
             }
             return
         }
@@ -1080,6 +1095,8 @@ public final class SplitManager: ObservableObject {
             let geometryChanged = updated.displayID != info.physical.displayID
                 || updated.pixelWidth != info.physical.pixelWidth
                 || updated.pixelHeight != info.physical.pixelHeight
+                || updated.nativePixelWidth != info.physical.nativePixelWidth
+                || updated.nativePixelHeight != info.physical.nativePixelHeight
                 || updated.pointWidth != info.physical.pointWidth
                 || updated.pointHeight != info.physical.pointHeight
                 || updated.backingScale != info.physical.backingScale
@@ -1087,18 +1104,22 @@ public final class SplitManager: ObservableObject {
 
             if !allVirtualsAlive || geometryChanged {
                 Log.info("display state changed across \(reason); reactivating \(info.layout.shortTitle)")
-                activate(display: updated, layout: info.layout, saveProfile: false, force: true)
+                activate(display: updated, layout: info.layout, saveProfile: false, force: true, modeChanged: geometryChanged)
             } else {
+                for vd in virtualDisplays.displays { vd.selectBestMode() }
                 if topology.wasPromotedForLock {
                     suppressReconfigUntil = Date().addingTimeInterval(1.5)
                     topology.applySplitArrangement(physical: updated, virtuals: virtualDisplays.displays)
                 }
-                for vd in virtualDisplays.displays { vd.selectBestMode() }
                 captureRetryCount = 0
                 restartPipelineForActiveSession(info)
+                let expectedGen = generation
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                    guard let self, !self.isSystemPaused, case .active = self.state else { return }
+                    guard let self, self.generation == expectedGen, !self.isSystemPaused, case .active = self.state else { return }
+                    self.verifyAndRepairVirtualOrder(expectedGen: expectedGen, reason: "post-resume")
                     self.canvasWindow?.syncToPhysicalScreen()
+                    self.cursorGuard.refreshBounds()
+                    self.cursorOverlay.refreshBounds()
                     self.cursorGuard.rescueIfOnPhysical(initialActivation: true)
                 }
             }

@@ -172,7 +172,11 @@ public final class VirtualDisplaySet {
             }
         }
 
+        let snapshotIDs = snapshot.map(\.displayID)
+
         func poll() {
+            // Stop polling immediately if this set was superseded by a newer layout switch or teardown.
+            guard self.displays.map(\.displayID) == snapshotIDs else { return }
             let elapsed = Date().timeIntervalSince(start)
             if isReady() || elapsed >= timeout {
                 if elapsed >= timeout {

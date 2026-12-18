@@ -161,7 +161,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotKeys = GlobalHotKeys(
             onToggleSplit: { [weak self] in self?.manager.toggleSplit() },
             onToggleStats: { [weak self] in self?.manager.toggleStatsOverlay() },
-            onSelectLayout: { [weak self] layout in self?.manager.applyLayout(layout) }
+            onSelectLayout: { [weak self] layout in
+                guard let self else { return }
+                let target = self.manager.state.activeInfo?.physical ?? self.manager.selectedDisplay
+                self.manager.applyLayout(layout, to: target)
+            }
         )
 
         installSignalHandlers()

@@ -49,7 +49,9 @@ public struct StatsOverlayView: View {
                                 .foregroundStyle(.white.opacity(0.7))
                         }
 
-                        Text("\(Int(info.physical.pixelWidth))×\(Int(info.physical.pixelHeight))")
+                        let resW = manager.stats.resolutionPx.width > 0 ? Int(manager.stats.resolutionPx.width) : info.physical.pixelWidth
+                        let resH = manager.stats.resolutionPx.height > 0 ? Int(manager.stats.resolutionPx.height) : info.physical.pixelHeight
+                        Text("\(resW)×\(resH)")
                             .monospacedDigit()
                             .foregroundStyle(.white.opacity(0.65))
                     }

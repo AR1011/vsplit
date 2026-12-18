@@ -46,16 +46,6 @@ public struct CompositorStats: Equatable, Sendable {
 
 /// Zero-copy Metal compositor that draws 2–4 virtual display IOSurfaces into a single CAMetalLayer covering
 /// the physical monitor in one GPU render pass.
-///
-/// Highlights:
-/// - **Direct `IOSurface → MTLTexture` caching:** Wraps each recycled SCK `IOSurfaceID` once via
-///   `device.makeTexture(descriptor:iosurface:plane:)` — zero per-frame CoreVideo wrapper allocations.
-/// - **Zero-wait minimum-interval pacer:** Renders immediately (~3.5–5 ms) on single-pane updates while coalescing
-///   rapid multi-pane bursts into a single GPU pass so the 3-drawable pool never thrashes.
-/// - **Optional zero-latency Metal cursor pass:** Blends the system cursor directly at live pointer coordinates
-///   without waking `ScreenCaptureKit`.
-/// - **2D seam dividers & brief layout flash:** Draws vertical and horizontal interior seams (for 2×2 / Main+2)
-///   and smoothly fades an accent flash on activation or layout change.
 public final class MetalCompositor {
     public let layer = CAMetalLayer()
 
@@ -65,8 +55,19 @@ public final class MetalCompositor {
     private let dividerPipeline: MTLRenderPipelineState
     private let cursorPipeline: MTLRenderPipelineState
 
+    private struct CachedSurface {
+        let texture: MTLTexture
+        let width: Int
+        let height: Int
+        let bytesPerRow: Int
+        let pixelFormat: MTLPixelFormat
+        var lastUsedFrame: UInt64
+    }
+
     /// Direct IOSurfaceID -> MTLTexture cache (accessed strictly on `renderQueue`).
-    private var surfaceCache: [IOSurfaceID: (texture: MTLTexture, width: Int, height: Int)] = [:]
+    private var surfaceCache: [IOSurfaceID: CachedSurface] = [:]
+    private var renderFrameIndex: UInt64 = 0
+    private let maxCachedSurfaces: Int
     /// Defensive fallback if a non-IOSurface CVPixelBuffer is ever submitted (accessed strictly on `renderQueue`).
     private var fallbackTextureCache: CVMetalTextureCache?
 
@@ -75,7 +76,6 @@ public final class MetalCompositor {
     private let paneRectsPx: [CGRect]
     private let interiorSeamsPx: [CGRect]
     private let refreshRate: Double
-    private let minPresentIntervalSec: Double
     private let tenBit: Bool
     private let metalPixelFormat: MTLPixelFormat
 
@@ -88,6 +88,7 @@ public final class MetalCompositor {
     private var renderedSeq: UInt64 = 0
     private var lastRenderStartSec: Double = 0
     private var renderScheduled = false
+    private var displaySyncEnabled: Bool
     private var stopped = false
     private var showSeamDivider: Bool
     private var firstFrameNotified = false
@@ -122,7 +123,8 @@ public final class MetalCompositor {
         tenBit: Bool,
         showSeamDivider: Bool
     ) {
-        guard let dev = MTLCreateSystemDefaultDevice(),
+        let preferredDev = physicalDisplayID != 0 ? CGDirectDisplayCopyCurrentMetalDevice(physicalDisplayID) : nil
+        guard let dev = preferredDev ?? MTLCreateSystemDefaultDevice(),
               let cmdQ = dev.makeCommandQueue() else {
             Log.error("metal: no Metal device available")
             return nil
@@ -133,9 +135,10 @@ public final class MetalCompositor {
         self.commandQueue = cmdQ
         self.canvasSizePx = canvasSizePx
         self.paneRectsPx = paneRectsPx
-        self.interiorSeamsPx = Self.computeInteriorSeams(paneRectsPx: paneRectsPx, canvasSizePx: canvasSizePx)
+        self.maxCachedSurfaces = max(12, paneRectsPx.count * 7)
+        self.interiorSeamsPx = Self.computeInteriorSeams(paneRectsPx: paneRectsPx)
         self.refreshRate = max(30.0, refreshRate)
-        self.minPresentIntervalSec = 0.72 / self.refreshRate
+        self.displaySyncEnabled = displaySyncEnabled
         self.tenBit = tenBit
         self.showSeamDivider = showSeamDivider
         self.metalPixelFormat = tenBit ? .bgr10a2Unorm : .bgra8Unorm
@@ -168,7 +171,6 @@ public final class MetalCompositor {
             curDesc.fragmentFunction = lib.makeFunction(name: "fs_cursor")
             curDesc.colorAttachments[0].pixelFormat = self.metalPixelFormat
             curDesc.colorAttachments[0].isBlendingEnabled = true
-            // CGImage drawn into premultipliedLast RGBA8 uses standard premultiplied alpha blending.
             curDesc.colorAttachments[0].sourceRGBBlendFactor = .one
             curDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             curDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
@@ -202,18 +204,20 @@ public final class MetalCompositor {
     }
 
     public func stop() {
-        statsTimer?.cancel()
-        statsTimer = nil
-
         lock.lock()
+        let timer = statsTimer
+        statsTimer = nil
         stopped = true
         latestBuffers = Array(repeating: nil, count: latestBuffers.count)
         cursorTexture = nil
         cursorProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
+        flashStartSec = 0
         renderScheduled = false
         onStats = nil
         onFirstFrame = nil
         lock.unlock()
+
+        timer?.cancel()
 
         renderQueue.async { [weak self] in
             guard let self else { return }
@@ -226,6 +230,9 @@ public final class MetalCompositor {
     }
 
     public func setDisplaySyncEnabled(_ enabled: Bool) {
+        lock.lock()
+        displaySyncEnabled = enabled
+        lock.unlock()
         DispatchQueue.main.async { [weak self] in
             self?.layer.displaySyncEnabled = enabled
         }
@@ -236,33 +243,38 @@ public final class MetalCompositor {
         guard !stopped else { lock.unlock(); return }
         showSeamDivider = show
         submittedSeq &+= 1
-        let delay = scheduleDelayLocked(now: CACurrentMediaTime())
+        let delay = scheduleDelayLocked(cursorOnly: false)
         lock.unlock()
         if let delay { scheduleRender(after: delay) }
     }
 
     /// Triggers a brief ~0.45 s glowing accent border along interior seams so the user sees the active split geometry.
     public func triggerSeamFlash() {
-        let now = CACurrentMediaTime()
         lock.lock()
         guard !stopped else { lock.unlock(); return }
-        flashStartSec = now
+        flashStartSec = CACurrentMediaTime()
         submittedSeq &+= 1
-        let delay = scheduleDelayLocked(now: now)
+        let delay = scheduleDelayLocked(cursorOnly: false)
         lock.unlock()
         if let delay { scheduleRender(after: delay) }
     }
 
     /// Uploads a new cursor bitmap into a tiny RGBA8 Metal texture (only called when the cursor shape changes).
+    /// Supports enlarged macOS Accessibility cursors up to 1024 px by downscaling safely into <= 256 px.
     public func updateCursorShape(_ snapshot: CursorShapeSnapshot) {
         let img = snapshot.cgImage
-        let w = img.width
-        let h = img.height
-        guard w > 0, h > 0, w <= 256, h <= 256 else { return }
+        let srcW = img.width
+        let srcH = img.height
+        guard srcW > 0, srcH > 0, srcW <= 1024, srcH <= 1024 else { return }
+
+        let maxDim = 256
+        let scaleDown = min(1.0, Double(maxDim) / Double(max(srcW, srcH)))
+        let w = max(1, Int((Double(srcW) * scaleDown).rounded()))
+        let h = max(1, Int((Double(srcH) * scaleDown).rounded()))
 
         let bytesPerRow = w * 4
         var pixels = [UInt8](repeating: 0, count: bytesPerRow * h)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = layer.colorspace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         let drew = pixels.withUnsafeMutableBytes { raw -> Bool in
             guard let ctx = CGContext(
@@ -274,6 +286,7 @@ public final class MetalCompositor {
                 space: colorSpace,
                 bitmapInfo: bitmapInfo
             ) else { return false }
+            ctx.interpolationQuality = .high
             ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
             ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
@@ -294,28 +307,25 @@ public final class MetalCompositor {
             }
         }
 
-        let now = CACurrentMediaTime()
         lock.lock()
         guard !stopped else { lock.unlock(); return }
         cursorTexture = tex
         submittedSeq &+= 1
-        let delay = scheduleDelayLocked(now: now)
+        let delay = scheduleDelayLocked(cursorOnly: true)
         lock.unlock()
         if let delay { scheduleRender(after: delay) }
     }
 
-    /// Updates live cursor coordinates and schedules an immediate GPU composite of the cached frames + cursor.
+    /// Updates live cursor coordinates and schedules a GPU composite of the cached frames + cursor.
     public func updateCursorPosition(_ projected: CursorCanvasProjector.ProjectedCursor) {
-        let now = CACurrentMediaTime()
         lock.lock()
         guard !stopped else { lock.unlock(); return }
         cursorProjected = projected
-        // Only trigger a mouse-only redraw if we have at least one frame to display.
         let hasFrame = latestBuffers.contains(where: { $0 != nil })
         var delay: Double? = nil
         if hasFrame {
             submittedSeq &+= 1
-            delay = scheduleDelayLocked(now: now)
+            delay = scheduleDelayLocked(cursorOnly: true)
         }
         lock.unlock()
         if let delay { scheduleRender(after: delay) }
@@ -334,7 +344,7 @@ public final class MetalCompositor {
             oldestPendingCaptureSec = capturedSec
         }
         submittedSeq &+= 1
-        let delay = scheduleDelayLocked(now: capturedSec)
+        let delay = scheduleDelayLocked(cursorOnly: false)
         var firstCallback: (() -> Void)?
         if !firstFrameNotified {
             firstFrameNotified = true
@@ -350,14 +360,19 @@ public final class MetalCompositor {
         }
     }
 
-    private func scheduleDelayLocked(now: Double) -> Double? {
+    /// Must be called with `lock` held. Always uses fresh `CACurrentMediaTime()` so thread preemption never adds
+    /// negative-elapsed delay, and paces VSync / cursor-only draws cleanly to display refresh.
+    private func scheduleDelayLocked(cursorOnly: Bool) -> Double? {
         guard !renderScheduled else { return nil }
         renderScheduled = true
-        let elapsed = now - lastRenderStartSec
-        if elapsed >= minPresentIntervalSec {
+        let now = CACurrentMediaTime()
+        let elapsed = max(0, now - lastRenderStartSec)
+        let targetFactor: Double = (displaySyncEnabled || cursorOnly) ? 0.95 : 0.72
+        let minInterval = targetFactor / refreshRate
+        if elapsed >= minInterval {
             return 0
         }
-        return minPresentIntervalSec - elapsed
+        return minInterval - elapsed
     }
 
     private func scheduleRender(after delay: Double) {
@@ -372,9 +387,9 @@ public final class MetalCompositor {
         renderQueue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let isStopped = self.stopped
+            let skip = self.stopped || self.submittedSeq > 0
             self.lock.unlock()
-            guard !isStopped,
+            guard !skip,
                   let drawable = self.layer.nextDrawable(),
                   let cmd = self.commandQueue.makeCommandBuffer() else { return }
             let rp = MTLRenderPassDescriptor()
@@ -390,19 +405,40 @@ public final class MetalCompositor {
         }
     }
 
-    // MARK: - Direct IOSurface Texture Binding (renderQueue only)
+    // MARK: - Direct IOSurface Texture Binding with Age-Based Pruning (renderQueue only)
+
+    private func metalFormat(for pb: CVPixelBuffer) -> MTLPixelFormat {
+        switch CVPixelBufferGetPixelFormatType(pb) {
+        case kCVPixelFormatType_32BGRA:
+            return .bgra8Unorm
+        case kCVPixelFormatType_ARGB2101010LEPacked:
+            return .bgr10a2Unorm
+        default:
+            return metalPixelFormat
+        }
+    }
 
     private func resolveTexture(for pb: CVPixelBuffer, retainFallback: inout [CVMetalTexture]) -> MTLTexture? {
         let w = CVPixelBufferGetWidth(pb)
         let h = CVPixelBufferGetHeight(pb)
+        let fmt = metalFormat(for: pb)
 
         if let surfaceRef = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
             let sid = IOSurfaceGetID(surfaceRef)
-            if sid != 0, let cached = surfaceCache[sid], cached.width == w, cached.height == h {
+            let bpr = IOSurfaceGetBytesPerRowOfPlane(surfaceRef, 0)
+            if sid != 0, var cached = surfaceCache[sid],
+               cached.width == w,
+               cached.height == h,
+               cached.bytesPerRow == bpr,
+               cached.pixelFormat == fmt,
+               let cachedSurf = cached.texture.iosurface,
+               CFEqual(cachedSurf, surfaceRef) {
+                cached.lastUsedFrame = renderFrameIndex
+                surfaceCache[sid] = cached
                 return cached.texture
             }
             let desc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: metalPixelFormat,
+                pixelFormat: fmt,
                 width: w,
                 height: h,
                 mipmapped: false
@@ -411,27 +447,44 @@ public final class MetalCompositor {
             desc.storageMode = .shared
             if let tex = device.makeTexture(descriptor: desc, iosurface: surfaceRef, plane: 0) {
                 if sid != 0 {
-                    if surfaceCache.count >= 36 {
-                        surfaceCache.removeAll(keepingCapacity: true)
-                    }
-                    surfaceCache[sid] = (tex, w, h)
+                    surfaceCache[sid] = CachedSurface(
+                        texture: tex,
+                        width: w,
+                        height: h,
+                        bytesPerRow: bpr,
+                        pixelFormat: fmt,
+                        lastUsedFrame: renderFrameIndex
+                    )
+                    pruneSurfaceCacheIfNeeded()
                 }
                 return tex
             }
         }
 
-        // Fallback for non-IOSurface pixel buffers.
         if fallbackTextureCache == nil {
             CVMetalTextureCacheCreate(nil, nil, device, nil, &fallbackTextureCache)
         }
         guard let cache = fallbackTextureCache else { return nil }
         var cvTex: CVMetalTexture?
-        let st = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, metalPixelFormat, w, h, 0, &cvTex)
+        let st = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, fmt, w, h, 0, &cvTex)
         guard st == kCVReturnSuccess, let cvTex, let mtlTex = CVMetalTextureGetTexture(cvTex) else {
             return nil
         }
         retainFallback.append(cvTex)
         return mtlTex
+    }
+
+    /// Prunes stale/orphaned IOSurfaces by age without flushing active surfaces (prevents memory pinning & eviction spikes).
+    private func pruneSurfaceCacheIfNeeded() {
+        guard surfaceCache.count > maxCachedSurfaces || renderFrameIndex % 120 == 0 else { return }
+        let cutoff = renderFrameIndex > 90 ? (renderFrameIndex - 90) : 0
+        surfaceCache = surfaceCache.filter { $0.value.lastUsedFrame >= cutoff }
+        if surfaceCache.count > maxCachedSurfaces {
+            let sortedKeys = surfaceCache.sorted { $0.value.lastUsedFrame < $1.value.lastUsedFrame }.map(\.key)
+            for k in sortedKeys.prefix(surfaceCache.count - maxCachedSurfaces) {
+                surfaceCache.removeValue(forKey: k)
+            }
+        }
     }
 
     // MARK: - Render Pass
@@ -449,7 +502,8 @@ public final class MetalCompositor {
 
         guard let drawable = layer.nextDrawable() else {
             lock.lock()
-            let hasPending = !stopped && submittedSeq != renderedSeq
+            let flashActive = flashStartSec > 0
+            let hasPending = !stopped && (submittedSeq != renderedSeq || flashActive)
             droppedCount += 1
             renderScheduled = hasPending
             lock.unlock()
@@ -457,6 +511,18 @@ public final class MetalCompositor {
                 renderQueue.asyncAfter(deadline: .now() + 0.006) { [weak self] in
                     self?.renderFrame()
                 }
+            }
+            return
+        }
+
+        guard let cmd = commandQueue.makeCommandBuffer() else {
+            lock.lock()
+            droppedCount += 1
+            let retry = !stopped && (submittedSeq != renderedSeq || flashStartSec > 0)
+            renderScheduled = retry
+            lock.unlock()
+            if retry {
+                renderQueue.asyncAfter(deadline: .now() + 0.006) { [weak self] in self?.renderFrame() }
             }
             return
         }
@@ -474,30 +540,22 @@ public final class MetalCompositor {
         let flashStart = flashStartSec
         let curTex = cursorTexture
         let curProj = cursorProjected
-        renderedSeq = submittedSeq
+        let seqSnapshot = submittedSeq
+        renderedSeq = seqSnapshot
         renderScheduled = false
         lock.unlock()
 
-        guard let cmd = commandQueue.makeCommandBuffer() else { return }
+        renderFrameIndex &+= 1
+        if renderFrameIndex % 120 == 0 {
+            pruneSurfaceCacheIfNeeded()
+        }
 
-        let hasMissing = buffers.contains(where: { $0 == nil })
-        let rp = MTLRenderPassDescriptor()
-        rp.colorAttachments[0].texture = drawable.texture
-        rp.colorAttachments[0].loadAction = hasMissing ? .clear : .dontCare
-        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1.0)
-        rp.colorAttachments[0].storeAction = .store
-
-        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rp) else { return }
-        enc.setRenderPipelineState(blitPipeline)
-
+        // Resolve all pane textures BEFORE configuring loadAction so any missing/unresolvable pane clears cleanly.
+        var resolvedPanes: [(rect: CGRect, texture: MTLTexture)] = []
+        resolvedPanes.reserveCapacity(buffers.count)
         var retainedBuffers: [CVPixelBuffer] = []
         retainedBuffers.reserveCapacity(buffers.count)
         var retainedFallback: [CVMetalTexture] = []
-
-        let drawableW = Double(drawable.texture.width)
-        let drawableH = Double(drawable.texture.height)
-        let scaleX = canvasSizePx.width > 0 ? drawableW / Double(canvasSizePx.width) : 1.0
-        let scaleY = canvasSizePx.height > 0 ? drawableH / Double(canvasSizePx.height) : 1.0
 
         for (rect, maybePB) in zip(paneRectsPx, buffers) {
             guard let pb = maybePB,
@@ -505,16 +563,39 @@ public final class MetalCompositor {
                 continue
             }
             retainedBuffers.append(pb)
+            resolvedPanes.append((rect, mtlTex))
+        }
 
-            let x0 = (Double(rect.minX) * scaleX).rounded()
-            let x1 = (Double(rect.maxX) * scaleX).rounded()
-            let y0 = (Double(rect.minY) * scaleY).rounded()
-            let y1 = (Double(rect.maxY) * scaleY).rounded()
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = drawable.texture
+        rp.colorAttachments[0].loadAction = (resolvedPanes.count < paneRectsPx.count) ? .clear : .dontCare
+        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1.0)
+        rp.colorAttachments[0].storeAction = .store
+
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rp) else {
+            lock.lock()
+            droppedCount += 1
+            lock.unlock()
+            return
+        }
+        enc.setRenderPipelineState(blitPipeline)
+
+        let drawableW = Double(drawable.texture.width)
+        let drawableH = Double(drawable.texture.height)
+        let scaleX = canvasSizePx.width > 0 ? drawableW / Double(canvasSizePx.width) : 1.0
+        let scaleY = canvasSizePx.height > 0 ? drawableH / Double(canvasSizePx.height) : 1.0
+
+        for (rect, mtlTex) in resolvedPanes {
+            let x0 = min(drawableW, max(0, (Double(rect.minX) * scaleX).rounded()))
+            let x1 = min(drawableW, max(x0, (Double(rect.maxX) * scaleX).rounded()))
+            let y0 = min(drawableH, max(0, (Double(rect.minY) * scaleY).rounded()))
+            let y1 = min(drawableH, max(y0, (Double(rect.maxY) * scaleY).rounded()))
+            guard x1 > x0 && y1 > y0 else { continue }
             enc.setViewport(MTLViewport(
                 originX: x0,
                 originY: y0,
-                width: max(1, x1 - x0),
-                height: max(1, y1 - y0),
+                width: x1 - x0,
+                height: y1 - y0,
                 znear: 0,
                 zfar: 1
             ))
@@ -527,12 +608,13 @@ public final class MetalCompositor {
         let flashAlpha: Float = (flashStart > 0 && flashElapsed >= 0 && flashElapsed < flashDurationSec)
             ? Float(1.0 - (flashElapsed / flashDurationSec))
             : 0
+        let drewFlash = flashAlpha > 0.01
 
-        if (drawDivider || flashAlpha > 0.01) && !interiorSeamsPx.isEmpty {
+        if (drawDivider || drewFlash) && !interiorSeamsPx.isEmpty {
             enc.setRenderPipelineState(dividerPipeline)
             var color: SIMD4<Float>
             let extraThickness: Double
-            if flashAlpha > 0.01 {
+            if drewFlash {
                 color = SIMD4<Float>(0.22, 0.56, 1.0, 0.78 * flashAlpha)
                 extraThickness = 4.0
             } else {
@@ -546,13 +628,13 @@ public final class MetalCompositor {
                 let x0: Double, y0: Double, w: Double, h: Double
                 if isVertical {
                     x0 = max(0, (Double(seam.minX) * scaleX).rounded() - extraThickness / 2.0)
-                    y0 = (Double(seam.minY) * scaleY).rounded()
+                    y0 = min(drawableH, max(0, (Double(seam.minY) * scaleY).rounded()))
                     w = min(extraThickness, drawableW - x0)
-                    h = max(1, (Double(seam.maxY) * scaleY).rounded() - y0)
+                    h = max(0, min(drawableH, (Double(seam.maxY) * scaleY).rounded()) - y0)
                 } else {
-                    x0 = (Double(seam.minX) * scaleX).rounded()
+                    x0 = min(drawableW, max(0, (Double(seam.minX) * scaleX).rounded()))
                     y0 = max(0, (Double(seam.minY) * scaleY).rounded() - extraThickness / 2.0)
-                    w = max(1, (Double(seam.maxX) * scaleX).rounded() - x0)
+                    w = max(0, min(drawableW, (Double(seam.maxX) * scaleX).rounded()) - x0)
                     h = min(extraThickness, drawableH - y0)
                 }
                 guard w > 0, h > 0 else { continue }
@@ -567,7 +649,6 @@ public final class MetalCompositor {
             let cy = Double(curProj.canvasRectPx.minY) * scaleY
             let cw = max(1, Double(curProj.canvasRectPx.width) * scaleX)
             let ch = max(1, Double(curProj.canvasRectPx.height) * scaleY)
-            // Clip viewport safely inside drawable bounds so Metal never rejects negative viewport origins near screen edges.
             let vx0 = max(0, cx)
             let vy0 = max(0, cy)
             let vx1 = min(drawableW, cx + cw)
@@ -608,32 +689,37 @@ public final class MetalCompositor {
         }
 
         cmd.present(drawable)
-        // Retain underlying CVPixelBuffers until GPU finishes sampling their IOSurfaces.
         cmd.addCompletedHandler { _ in
             _ = retainedBuffers
             _ = retainedFallback
         }
         cmd.commit()
 
-        // Continue driving seam flash fade-out or pick up any frame that arrived while encoding.
+        // Schedule next frame cleanly:
+        // - Real pending frames run at full speed (never clamped to 60 Hz during flash).
+        // - If a seam flash was drawn, always schedule a follow-up until one clean frame with flashAlpha == 0 is drawn.
         lock.lock()
-        let keepFlashing = !stopped && flashStart > 0 && (CACurrentMediaTime() - flashStart) < flashDurationSec
-        let nextDelay: Double?
-        if !stopped && submittedSeq != renderedSeq {
-            nextDelay = scheduleDelayLocked(now: CACurrentMediaTime())
-        } else if keepFlashing {
-            nextDelay = scheduleDelayLocked(now: CACurrentMediaTime()) ?? nil
-        } else {
-            nextDelay = nil
+        if flashStart > 0 && !drewFlash && flashStartSec == flashStart {
+            flashStartSec = 0
+        }
+        let hasNewFrames = !stopped && submittedSeq != renderedSeq
+        let needsFlashStep = !stopped && flashStartSec > 0
+        var nextDelay: Double? = nil
+        if hasNewFrames {
+            nextDelay = scheduleDelayLocked(cursorOnly: false)
+        } else if needsFlashStep {
+            if let d = scheduleDelayLocked(cursorOnly: false) {
+                nextDelay = max(d, 0.016)
+            }
         }
         lock.unlock()
+
         if let nextDelay {
-            scheduleRender(after: max(nextDelay, keepFlashing ? 0.016 : 0))
+            scheduleRender(after: nextDelay)
         }
     }
 
-    /// Computes all vertical and horizontal interior seam segments between panes (works for 1D columns and 2D grids).
-    private static func computeInteriorSeams(paneRectsPx: [CGRect], canvasSizePx: CGSize) -> [CGRect] {
+    private static func computeInteriorSeams(paneRectsPx: [CGRect]) -> [CGRect] {
         var seams: [CGRect] = []
         for r in paneRectsPx {
             if r.minX > 1 {
@@ -653,7 +739,9 @@ public final class MetalCompositor {
             self?.emitStats()
         }
         timer.resume()
+        lock.lock()
         statsTimer = timer
+        lock.unlock()
     }
 
     private func emitStats() {

@@ -105,7 +105,7 @@ build/VSplit.app/Contents/MacOS/VSplit --test-split 50/50 --simulate-ultrawide 7
 - **Private API:** `CGVirtualDisplay` is an undocumented CoreGraphics interface. It cannot be distributed on the Mac App Store and could change in future macOS updates.
 - **Latency:** Although frames stay in unified GPU memory with no video encoding, compositing through `ScreenCaptureKit` + `Metal` adds roughly one display frame of latency compared to hardware Picture-by-Picture (PBP) over two cables.
 - **DRM video:** Hardware-protected DRM streams (e.g. Safari Netflix/Apple TV+ HDCP playback) may render black in `ScreenCaptureKit` captures.
-- **Hardware cursor:** Cursor rendering uses `ScreenCaptureKit`'s `showsCursor = true`, so cursor latency matches frame compositing latency.
+- **Custom cursors:** Zero-latency Metal cursor compositing is enabled by default (falling back cleanly to macOS's `ScreenCaptureKit` system cursor toggle in Settings if an app draws custom hardware cursor effects).
 
 ## License
 

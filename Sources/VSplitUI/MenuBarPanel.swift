@@ -145,7 +145,8 @@ public final class StatusPanelController: NSObject, NSWindowDelegate {
         let br = bw.convertToScreen(button.convert(button.bounds, to: nil))
         let vis = (bw.screen ?? NSScreen.main)?.visibleFrame ?? .zero
         let x = min(max(br.minX - 8, vis.minX + 6), vis.maxX - size.width - 6)
-        let h = min(size.height, br.minY - 5 - vis.minY)
+        let availableH = max(240, br.minY - 5 - vis.minY)
+        let h = min(size.height, availableH)
         panel.setFrame(NSRect(x: x, y: br.minY - 5 - h, width: size.width, height: h), display: true)
         panel.invalidateShadow()
     }
@@ -176,7 +177,7 @@ public struct MenuBarPanelView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Header
+            // Header (pinned)
             HStack {
                 Text("VSplit").font(.system(size: 13, weight: .semibold))
                 Spacer()
@@ -188,6 +189,27 @@ public struct MenuBarPanelView: View {
             .padding(.top, 10)
             .padding(.bottom, 8)
 
+            // Body scrolls automatically on short displays (e.g. 540 pt tall 2x2 Quad panes) while keeping
+            // Header and Settings/Quit footer pinned and accessible.
+            ViewThatFits(in: .vertical) {
+                panelContent
+                ScrollView(.vertical, showsIndicators: true) {
+                    panelContent
+                }
+            }
+
+            Divider().padding(.horizontal, 14).padding(.vertical, 4)
+
+            PanelRow(title: "Settings…", shortcut: "⌘,", keyEquivalent: ",", action: actions.openSettings)
+            PanelRow(title: "Quit VSplit", shortcut: "⌘Q", keyEquivalent: "q", action: actions.quit)
+        }
+        .padding(.bottom, 5)
+        .frame(width: 320)
+    }
+
+    @ViewBuilder
+    private var panelContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
             // Primary display toggle
             if let display = manager.selectedDisplay {
                 TargetDisplayHeader(manager: manager, display: display)
@@ -259,15 +281,7 @@ public struct MenuBarPanelView: View {
             LayoutGrid(manager: manager)
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
-
-            Divider().padding(.horizontal, 14).padding(.vertical, 4)
-
-            PanelRow(title: "Settings…", shortcut: "⌘,", keyEquivalent: ",", action: actions.openSettings)
-            PanelRow(title: "Quit VSplit", shortcut: "⌘Q", keyEquivalent: "q", action: actions.quit)
         }
-        .padding(.bottom, 5)
-        .frame(width: 320)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var headlineText: String {
@@ -372,30 +386,31 @@ private struct DisplaySwitcherStrip: View {
     @ObservedObject var manager: SplitManager
 
     var body: some View {
-        HStack(spacing: 6) {
-            ForEach(manager.physicalDisplays) { d in
-                let selected = manager.selectedDisplay?.uuid == d.uuid
-                Button {
-                    manager.selectedDisplayUUID = d.uuid
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: d.isBuiltIn ? "laptopcomputer" : "display")
-                            .font(.system(size: 10))
-                        Text(d.name)
-                            .font(.system(size: 11, weight: selected ? .semibold : .regular))
-                            .lineLimit(1)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(manager.physicalDisplays) { d in
+                    let selected = manager.selectedDisplay?.uuid == d.uuid
+                    Button {
+                        manager.selectedDisplayUUID = d.uuid
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: d.isBuiltIn ? "laptopcomputer" : "display")
+                                .font(.system(size: 10))
+                            Text(d.name)
+                                .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05))
+                        )
+                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05))
-                    )
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
-            Spacer(minLength: 0)
         }
     }
 }

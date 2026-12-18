@@ -146,7 +146,11 @@ public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         let cfg = SCStreamConfiguration()
         cfg.width = pixelWidth
         cfg.height = pixelHeight
-        cfg.scalesToFit = false
+        // Fill the texture edge-to-edge under both native-panel pixel capping and 1x fallback without 1 px black bars.
+        cfg.scalesToFit = true
+        if #available(macOS 14.0, *) {
+            cfg.preservesAspectRatio = false
+        }
         cfg.pixelFormat = tenBit ? kCVPixelFormatType_ARGB2101010LEPacked : kCVPixelFormatType_32BGRA
         cfg.colorSpaceName = colorSpaceName
         // `.zero` delivers at the virtual display's native refresh rate without beat-frequency frame drops.

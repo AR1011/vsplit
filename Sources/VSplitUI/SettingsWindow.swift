@@ -26,8 +26,10 @@ public final class SettingsWindowController {
         let host = NSHostingController(rootView: view)
         let w = NSWindow(contentViewController: host)
         w.title = "VSplit Settings"
-        w.styleMask = [.titled, .closable, .miniaturizable]
-        w.setContentSize(NSSize(width: 520, height: 560))
+        w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        w.minSize = NSSize(width: 500, height: 480)
+        w.maxSize = NSSize(width: 680, height: 1100)
+        w.setContentSize(NSSize(width: 520, height: 580))
         w.center()
         ensureWindowOffParkedDisplay(w)
         w.isReleasedWhenClosed = false
@@ -61,6 +63,7 @@ public struct SettingsRootView: View {
     @State private var customPaneCount: Int = 2
     @State private var customSplit1: Double = 0.60
     @State private var customSplit2: Double = 0.50
+    @State private var customSplit4: Double = 0.52
     @State private var checkingUpdates = false
     @State private var updateStatus: UpdateCheckResult?
     private let previewMode: Bool
@@ -149,14 +152,15 @@ public struct SettingsRootView: View {
                     }
                 } else {
                     HStack {
-                        Text("Inner \(Int((customSplit2 * 100).rounded()))%")
+                        let innerEach = Int(((customSplit4 / 2) * 100).rounded())
+                        let outerEach = Int((((1 - customSplit4) / 2) * 100).rounded())
+                        Text("Inner \(innerEach)%×2")
                             .monospacedDigit()
                             .frame(width: 82, alignment: .leading)
-                        Slider(value: $customSplit2, in: 0.40...0.64, step: 0.04)
-                        let outer = Int((((1 - customSplit2) / 2) * 100).rounded())
-                        Text("Outer \(outer)%")
+                        Slider(value: $customSplit4, in: 0.40...0.64, step: 0.04)
+                        Text("Outer \(outerEach)%×2")
                             .monospacedDigit()
-                            .frame(width: 70, alignment: .trailing)
+                            .frame(width: 82, alignment: .trailing)
                     }
                 }
 
@@ -208,7 +212,7 @@ public struct SettingsRootView: View {
                     set: { val in manager.updateConfig { $0.directColorScanout = val } }
                 )) {
                     Text("Direct color scanout (wide-gamut fast path)")
-                    Text("Matches the monitor's ICC color profile directly so WindowServer skips full-screen color conversion.")
+                    Text("Bypasses WindowServer color-matching shaders for lowest latency. Turn off for strict ICC color accuracy.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
 
@@ -356,7 +360,7 @@ public struct SettingsRootView: View {
             let r = manager.config.customRatios
             if r.count == 4 {
                 customPaneCount = 4
-                customSplit2 = min(max(r[1] + r[2], 0.40), 0.64)
+                customSplit4 = min(max(r[1] + r[2], 0.40), 0.64)
             } else if r.count == 3 {
                 customPaneCount = 3
                 customSplit2 = min(max(r[1], 0.34), 0.66)
@@ -374,8 +378,8 @@ public struct SettingsRootView: View {
             let side = (1.0 - customSplit2) / 2.0
             return .custom([side, customSplit2, side])
         } else {
-            let outer = (1.0 - customSplit2) / 2.0
-            let inner = customSplit2 / 2.0
+            let outer = (1.0 - customSplit4) / 2.0
+            let inner = customSplit4 / 2.0
             return .custom([outer, inner, inner, outer])
         }
     }

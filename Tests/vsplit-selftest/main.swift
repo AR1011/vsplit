@@ -320,6 +320,25 @@ runTest("CursorCanvasProjector projects 2x2 Quad coordinates accurately") {
     check(proj.visible, "cursor visible inside bottom-right pane")
     check(abs(proj.canvasRectPx.minX - (5760 - 8)) < 1.0 && abs(proj.canvasRectPx.minY - (1620 - 8)) < 1.0, "hotspot-adjusted pixel coords exact")
 
+    // Cursor at exact bottom pixel row (auto-hide Dock, y == maxY) and right bezel (x == maxX) stays visible.
+    let bottomEdge = CursorCanvasProjector.project(
+        cgPoint: CGPoint(x: 960, y: 1080),
+        virtualBounds: vBounds,
+        paneRectsPx: pxRects,
+        cursorSizePt: CGSize(width: 20, height: 20),
+        hotSpotPt: CGPoint(x: 4, y: 4)
+    )
+    check(bottomEdge.visible, "cursor stays visible at inclusive bottom edge y == maxY")
+
+    let rightEdge = CursorCanvasProjector.project(
+        cgPoint: CGPoint(x: 3840, y: 540),
+        virtualBounds: vBounds,
+        paneRectsPx: pxRects,
+        cursorSizePt: CGSize(width: 20, height: 20),
+        hotSpotPt: CGPoint(x: 4, y: 4)
+    )
+    check(rightEdge.visible, "cursor stays visible at inclusive right edge x == maxX")
+
     // Cursor outside virtual displays (e.g. on MacBook below) -> hidden
     let offscreen = CursorCanvasProjector.project(
         cgPoint: CGPoint(x: 1500, y: 1500),
@@ -331,11 +350,38 @@ runTest("CursorCanvasProjector projects 2x2 Quad coordinates accurately") {
     check(!offscreen.visible, "cursor hidden when on built-in MacBook display")
 }
 
-runTest("UpdateChecker semver comparison") {
+runTest("Clamshell-to-lid-open avoids overlapping built-in display at (0,0)") {
+    let savedClamshellPhysical = CGRect(x: 0, y: 0, width: 3840, height: 1080)
+    let macbookPrimary = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    let arr = TopologyPlanner.planArrangement(
+        physicalFrame: savedClamshellPhysical,
+        virtualSizes: [CGSize(width: 1920, height: 1080), CGSize(width: 1920, height: 1080)],
+        otherDisplayFrames: [macbookPrimary]
+    )
+    let v0 = CGRect(origin: arr.virtualOrigins[0], size: CGSize(width: 1920, height: 1080))
+    let v1 = CGRect(origin: arr.virtualOrigins[1], size: CGSize(width: 1920, height: 1080))
+    let parked = CGRect(origin: arr.parkedPhysicalOrigin, size: savedClamshellPhysical.size)
+    check(!v0.intersects(macbookPrimary) && !v1.intersects(macbookPrimary), "virtual displays do not overlap built-in primary at (0,0)")
+    check(v0.maxY == macbookPrimary.minY && v1.maxY == macbookPrimary.minY, "virtual displays sit flush above built-in display")
+    check(!TopologyPlanner.overlapsOrSharesEdge(parked, macbookPrimary), "parked physical does not touch built-in display")
+    check(!TopologyPlanner.overlapsOrSharesEdge(parked, v0) && !TopologyPlanner.overlapsOrSharesEdge(parked, v1), "parked physical does not touch virtuals")
+}
+
+runTest("UpdateChecker semver comparison and strict release URL validation") {
     check(UpdateChecker.isNewer("0.2.0", than: "0.1.2"), "0.2.0 > 0.1.2")
     check(UpdateChecker.isNewer("1.0.0", than: "0.9.9"), "1.0.0 > 0.9.9")
+    check(UpdateChecker.isNewer("v0.2.1+build.4", than: "0.2.0"), "strips v prefix and +build metadata")
+    check(UpdateChecker.isNewer("0.2.0", than: "0.2.0-beta.1"), "stable > prerelease")
+    check(!UpdateChecker.isNewer("0.2.0-rc.1", than: "0.2.0"), "prerelease is not newer than stable")
+    check(UpdateChecker.isNewer("0.2.0-rc.2", than: "0.2.0-rc.1"), "prerelease numeric ordering")
     check(!UpdateChecker.isNewer("0.2.0", than: "0.2.0"), "equal is not newer")
     check(!UpdateChecker.isNewer("0.1.9", than: "0.2.0"), "older is not newer")
+
+    check(UpdateChecker.validatedReleaseURL("https://github.com/AR1011/vsplit/releases/tag/v0.2.1") != nil, "accepts official GitHub release URL")
+    check(UpdateChecker.validatedReleaseURL("http://github.com/AR1011/vsplit/releases/tag/v0.2.1") == nil, "rejects http scheme")
+    check(UpdateChecker.validatedReleaseURL("file:///Applications/Calculator.app") == nil, "rejects file scheme")
+    check(UpdateChecker.validatedReleaseURL("https://evil.example.com/AR1011/vsplit/releases") == nil, "rejects untrusted host")
+    check(UpdateChecker.validatedReleaseURL("https://github.com/other/repo/releases") == nil, "rejects other repo")
 }
 
 print("Result: \(passed) assertions passed, \(failures) failed.")

@@ -66,10 +66,23 @@ public final class CursorGuard {
     private var lastValidCGPoint: CGPoint?
     private var lastWarpNs: UInt64 = 0
     public var enabled: Bool = true
+    /// Called immediately after `CGWarpMouseCursorPosition` so the zero-latency Metal cursor stays visible.
+    public var onWarp: ((CGPoint) -> Void)?
 
     public init() {}
 
-    deinit { stop() }
+    deinit {
+        if Thread.isMainThread {
+            stop()
+        } else {
+            let gm = globalMonitor
+            let lm = localMonitor
+            DispatchQueue.main.async {
+                if let gm { NSEvent.removeMonitor(gm) }
+                if let lm { NSEvent.removeMonitor(lm) }
+            }
+        }
+    }
 
     public func start(physicalID: CGDirectDisplayID, virtualIDs: [CGDirectDisplayID]) {
         stop()
@@ -128,7 +141,7 @@ public final class CursorGuard {
         guard enabled, physicalID != 0, !virtualIDs.isEmpty else { return }
         refreshBounds()
         let pos = currentCGMouseLocation()
-        guard cachedPhysicalBounds.contains(pos) else {
+        guard isInsidePhysical(pos) else {
             lastValidCGPoint = pos
             return
         }
@@ -151,7 +164,7 @@ public final class CursorGuard {
         if mods == [.control, .option, .shift] { return }
 
         let pos = currentCGMouseLocation()
-        if cachedPhysicalBounds.contains(pos) {
+        if isInsidePhysical(pos) {
             let now = nowNs()
             guard now &- lastWarpNs > 5_000_000 else { return }
             if let target = CursorMapper.redirectPoint(
@@ -168,12 +181,19 @@ public final class CursorGuard {
         }
     }
 
+    private func isInsidePhysical(_ p: CGPoint) -> Bool {
+        let b = cachedPhysicalBounds
+        guard b.width > 0, b.height > 0 else { return false }
+        return p.x >= b.minX && p.x <= b.maxX && p.y >= b.minY && p.y <= b.maxY
+    }
+
     private func warp(to point: CGPoint) {
         lastWarpNs = nowNs()
         lastValidCGPoint = point
         CGWarpMouseCursorPosition(point)
         // Re-associate immediately so macOS doesn't apply its default ~250ms post-warp local event suppression delay.
         CGAssociateMouseAndMouseCursorPosition(1)
+        onWarp?(point)
     }
 
     /// Converts NSEvent.mouseLocation (zero-allocation Cocoa bottom-left) into CoreGraphics top-left coordinates.

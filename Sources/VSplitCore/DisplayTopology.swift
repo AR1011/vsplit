@@ -31,7 +31,19 @@ public enum TopologyPlanner {
         otherDisplayFrames: [CGRect]
     ) -> Arrangement {
         let hasOtherPrimary = otherDisplayFrames.contains { abs($0.minX) < 1.0 && abs($0.minY) < 1.0 }
-        let startOrigin = hasOtherPrimary ? physicalFrame.origin : .zero
+        var startOrigin = hasOtherPrimary ? physicalFrame.origin : .zero
+
+        // Avoid placing virtual displays on top of another active display (e.g. MacBook lid opened after
+        // activating in clamshell mode where savedPhysicalOrigin was (0, 0) and built-in also claims (0, 0)).
+        let proposedUnion = CGRect(origin: startOrigin, size: physicalFrame.size)
+        if otherDisplayFrames.contains(where: { $0.intersects(proposedUnion) }),
+           let primaryOther = otherDisplayFrames.first(where: { abs($0.minX) < 1.0 && abs($0.minY) < 1.0 }) {
+            // Place the ultrawide's virtual displays centered cleanly directly above the built-in primary screen.
+            startOrigin = CGPoint(
+                x: (primaryOther.midX - physicalFrame.width / 2.0).rounded(),
+                y: (primaryOther.minY - physicalFrame.height).rounded()
+            )
+        }
 
         var virtualOrigins: [CGPoint] = []
         var virtualFrames: [CGRect] = []
@@ -105,9 +117,18 @@ public final class DisplayTopology {
 
     /// Captures the physical display's current mode before virtual displays are created, so we can immediately
     /// restore it if macOS auto-mirrors or downgrades the physical display's mode when adding virtual displays.
-    public func capturePhysicalModeIfNeeded(for physical: PhysicalDisplay) {
-        if savedPhysicalUUID != physical.uuid || savedPhysicalMode == nil {
-            savedPhysicalMode = CGDisplayCopyDisplayMode(physical.displayID)
+    /// Pass `updateExisting: true` when the user intentionally changed monitor resolution in System Settings.
+    public func capturePhysicalModeIfNeeded(for physical: PhysicalDisplay, updateExisting: Bool = false) {
+        if savedPhysicalUUID != physical.uuid || savedPhysicalMode == nil || updateExisting {
+            if CGDisplayMirrorsDisplay(physical.displayID) == kCGNullDirectDisplay,
+               let live = CGDisplayCopyDisplayMode(physical.displayID),
+               live.width == physical.pointWidth,
+               live.height == physical.pointHeight,
+               live.pixelWidth == physical.pixelWidth {
+                savedPhysicalMode = live
+            } else if savedPhysicalMode == nil {
+                savedPhysicalMode = CGDisplayCopyDisplayMode(physical.displayID)
+            }
         }
     }
 
@@ -237,6 +258,13 @@ public final class DisplayTopology {
                 return false
             }
         }
+        for (i, vd) in virtuals.enumerated() {
+            if CGDisplayMirrorsDisplay(vd.displayID) != kCGNullDirectDisplay { return false }
+            if abs(vBounds[i].width - CGFloat(vd.spec.pointWidth)) > 4.0
+                || abs(vBounds[i].height - CGFloat(vd.spec.pointHeight)) > 4.0 {
+                return false
+            }
+        }
         let origin0 = vBounds[0].origin
         let local0 = virtuals[0].spec.canvasRectPt.origin
         for i in 1..<vBounds.count {
@@ -303,7 +331,18 @@ public final class DisplayTopology {
             CGConfigureDisplayWithDisplayMode(cfg, displayID, savedMode, nil)
         }
         let activeOthers = savedOtherOrigins.filter { CGDisplayIsOnline($0.key) != 0 && CGDisplayIsActive($0.key) != 0 }
-        let targetOrigin = activeOthers.isEmpty ? .zero : savedOrigin
+        var targetOrigin = activeOthers.isEmpty ? .zero : savedOrigin
+        if !activeOthers.isEmpty,
+           let primaryOtherID = activeOthers.first(where: { abs($0.value.x) < 1 && abs($0.value.y) < 1 })?.key,
+           abs(targetOrigin.x) < 1 && abs(targetOrigin.y) < 1 {
+            // Clamshell -> lid-open -> deactivate: place physical monitor cleanly above the primary built-in screen.
+            let pBounds = CGDisplayBounds(displayID)
+            let otherBounds = CGDisplayBounds(primaryOtherID)
+            targetOrigin = CGPoint(
+                x: (otherBounds.midX - pBounds.width / 2.0).rounded(),
+                y: (otherBounds.minY - pBounds.height).rounded()
+            )
+        }
         CGConfigureDisplayOrigin(cfg, displayID, Int32(targetOrigin.x.rounded()), Int32(targetOrigin.y.rounded()))
         for (id, o) in activeOthers {
             CGConfigureDisplayOrigin(cfg, id, Int32(o.x.rounded()), Int32(o.y.rounded()))
@@ -386,14 +425,16 @@ public enum WindowGather {
                 let frameArea = max(1, frame.width * frame.height)
                 guard !overlap.isNull && (overlap.width * overlap.height) / frameArea >= 0.4 else { continue }
 
+                let unionW = max(1, targets.map(\.canvasRectPt.maxX).max() ?? physBounds.width)
+                let unionH = max(1, targets.map(\.canvasRectPt.maxY).max() ?? physBounds.height)
                 let relCenterX = max(0, min(1, (frame.midX - physBounds.minX) / physBounds.width))
                 let relCenterY = max(0, min(1, (frame.midY - physBounds.minY) / physBounds.height))
 
                 let target = targets.first { t in
-                    let minU = t.canvasRectPt.minX / physBounds.width
-                    let maxU = t.canvasRectPt.maxX / physBounds.width
-                    let minV = t.canvasRectPt.minY / physBounds.height
-                    let maxV = t.canvasRectPt.maxY / physBounds.height
+                    let minU = t.canvasRectPt.minX / unionW
+                    let maxU = t.canvasRectPt.maxX / unionW
+                    let minV = t.canvasRectPt.minY / unionH
+                    let maxV = t.canvasRectPt.maxY / unionH
                     return relCenterX >= minU && relCenterX <= maxU && relCenterY >= minV && relCenterY <= maxV
                 } ?? targets[0]
 
@@ -405,7 +446,7 @@ public enum WindowGather {
                 let localX = (frame.minX - physBounds.minX) - target.canvasRectPt.minX
                 let localY = (frame.minY - physBounds.minY) - target.canvasRectPt.minY
                 let clampedX = dest.minX + max(0, min(localX, dest.width - newSize.width))
-                let clampedY = dest.minY + max(0, min(localY, dest.height - newSize.height))
+                let clampedY = max(dest.minY, min(dest.minY + localY, dest.maxY - newSize.height))
                 var newPos = CGPoint(x: clampedX.rounded(), y: clampedY.rounded())
 
                 guard let sizeVal = AXValueCreate(.cgSize, &newSize),
@@ -434,7 +475,7 @@ public enum WindowGather {
         if let screen = DisplayEnumerator.nsScreen(for: id) {
             let v = screen.visibleFrame
             let r = CGRect(x: v.minX, y: primaryH - v.maxY, width: v.width, height: v.height)
-            if r.width > 100 && r.height > 100 && b.intersects(r) {
+            if r.width > 100 && r.height > 100 && b.insetBy(dx: -1, dy: -1).contains(r) {
                 return r
             }
         }

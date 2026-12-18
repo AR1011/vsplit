@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Pure coordinate projection helper mapping a global CG mouse coordinate inside a virtual display
@@ -22,22 +23,44 @@ public enum CursorCanvasProjector {
               cursorSizePt.width > 0, cursorSizePt.height > 0 else {
             return ProjectedCursor(visible: false, canvasRectPx: .zero)
         }
-        for (vb, pxRect) in zip(virtualBounds, paneRectsPx) {
-            guard vb.width > 0, vb.height > 0, vb.contains(cgPoint) else { continue }
-            let scaleX = pxRect.width / vb.width
-            let scaleY = pxRect.height / vb.height
-            let localX = (cgPoint.x - vb.minX) * scaleX
-            let localY = (cgPoint.y - vb.minY) * scaleY
-            let wPx = cursorSizePt.width * scaleX
-            let hPx = cursorSizePt.height * scaleY
-            let originX = pxRect.minX + localX - hotSpotPt.x * scaleX
-            let originY = pxRect.minY + localY - hotSpotPt.y * scaleY
-            return ProjectedCursor(
-                visible: true,
-                canvasRectPx: CGRect(x: originX, y: originY, width: wPx, height: hPx)
-            )
+
+        // Prefer strict half-open contains first so shared interior seams match unambiguously.
+        if let idx = virtualBounds.firstIndex(where: { $0.width > 0 && $0.height > 0 && $0.contains(cgPoint) }) {
+            return makeProjection(cgPoint: cgPoint, vb: virtualBounds[idx], pxRect: paneRectsPx[idx], cursorSizePt: cursorSizePt, hotSpotPt: hotSpotPt)
         }
+
+        // Second pass with inclusive maxX/maxY so the cursor stays visible at the bottom pixel row (auto-hide Dock)
+        // and far-right bezel where Cocoa `mouseLocation.y == 0` maps to `cgPoint.y == vb.maxY`.
+        if let idx = virtualBounds.firstIndex(where: { vb in
+            vb.width > 0 && vb.height > 0
+                && cgPoint.x >= vb.minX && cgPoint.x <= vb.maxX
+                && cgPoint.y >= vb.minY && cgPoint.y <= vb.maxY
+        }) {
+            return makeProjection(cgPoint: cgPoint, vb: virtualBounds[idx], pxRect: paneRectsPx[idx], cursorSizePt: cursorSizePt, hotSpotPt: hotSpotPt)
+        }
+
         return ProjectedCursor(visible: false, canvasRectPx: .zero)
+    }
+
+    private static func makeProjection(
+        cgPoint: CGPoint,
+        vb: CGRect,
+        pxRect: CGRect,
+        cursorSizePt: CGSize,
+        hotSpotPt: CGPoint
+    ) -> ProjectedCursor {
+        let scaleX = pxRect.width / vb.width
+        let scaleY = pxRect.height / vb.height
+        let localX = (cgPoint.x - vb.minX) * scaleX
+        let localY = (cgPoint.y - vb.minY) * scaleY
+        let wPx = cursorSizePt.width * scaleX
+        let hPx = cursorSizePt.height * scaleY
+        let originX = pxRect.minX + localX - hotSpotPt.x * scaleX
+        let originY = pxRect.minY + localY - hotSpotPt.y * scaleY
+        return ProjectedCursor(
+            visible: true,
+            canvasRectPx: CGRect(x: originX, y: originY, width: wPx, height: hPx)
+        )
     }
 }
 
@@ -48,8 +71,31 @@ public struct CursorShapeSnapshot {
     public let hotSpotPt: CGPoint
 }
 
-/// Tracks the system cursor shape (`NSCursor.currentSystem`) and live pointer position so `MetalCompositor`
-/// can blend the pointer directly in its GPU pass with near-zero latency and zero ScreenCaptureKit wakeups.
+/// Lightweight dlsym lookup for CoreGraphics' `CGSCurrentCursorSeed()` (zero-allocation kernel cursor seed)
+/// and `CGCursorIsVisible()` (cursor visibility state while typing / watching fullscreen video).
+private enum CursorSeedBridge {
+    typealias SeedFn = @convention(c) () -> Int32
+    typealias VisibleFn = @convention(c) () -> Int32
+
+    static let currentSeed: SeedFn? = {
+        guard let sym = dlsym(dlopen(nil, RTLD_LAZY), "CGSCurrentCursorSeed") else { return nil }
+        return unsafeBitCast(sym, to: SeedFn.self)
+    }()
+
+    static let cursorIsVisible: VisibleFn? = {
+        guard let sym = dlsym(dlopen(nil, RTLD_LAZY), "CGCursorIsVisible") else { return nil }
+        return unsafeBitCast(sym, to: VisibleFn.self)
+    }()
+
+    static var isVisible: Bool {
+        guard let fn = cursorIsVisible else { return true }
+        return fn() != 0
+    }
+}
+
+/// Tracks the system cursor shape (`NSCursor.currentSystem`), system cursor visibility (`CGCursorIsVisible()`),
+/// and live pointer position so `MetalCompositor` can blend the pointer directly in its GPU pass with near-zero
+/// latency and zero ScreenCaptureKit wakeups.
 public final class CursorOverlayTracker {
     public var onShapeChange: ((CursorShapeSnapshot) -> Void)?
     public var onPositionChange: ((CursorCanvasProjector.ProjectedCursor) -> Void)?
@@ -61,7 +107,9 @@ public final class CursorOverlayTracker {
 
     private var currentSizePt: CGSize = CGSize(width: 20, height: 20)
     private var currentHotSpotPt: CGPoint = .zero
+    private var lastCursorSeed: Int32?
     private var lastShapeHash: Int?
+    private var lastSystemVisible: Bool = true
     private var lastProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
 
     private var shapeTimer: Timer?
@@ -70,20 +118,39 @@ public final class CursorOverlayTracker {
 
     public init() {}
 
-    deinit { stop() }
+    deinit {
+        if Thread.isMainThread {
+            stop()
+        } else {
+            let t = shapeTimer
+            let gm = globalMonitor
+            let lm = localMonitor
+            DispatchQueue.main.async {
+                t?.invalidate()
+                if let gm { NSEvent.removeMonitor(gm) }
+                if let lm { NSEvent.removeMonitor(lm) }
+            }
+        }
+    }
 
     public func start(virtualIDs: [CGDirectDisplayID], paneRectsPx: [CGRect]) {
         stop()
         self.virtualIDs = virtualIDs
         self.paneRectsPx = paneRectsPx
+        self.lastCursorSeed = nil
         self.lastShapeHash = nil
+        self.lastSystemVisible = true
         refreshBounds()
-        pollCursorShape()
+        pollCursorShape(force: true)
         emitCurrentPosition(force: true)
 
-        shapeTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            self?.pollCursorShape()
+        // Attach to `.common` run-loop mode so cursor shape and visibility still update during drags and menu tracking.
+        let interval: TimeInterval = (CursorSeedBridge.currentSeed != nil) ? (1.0 / 30.0) : (1.0 / 10.0)
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.pollCursorShape(force: false)
         }
+        RunLoop.main.add(t, forMode: .common)
+        shapeTimer = t
 
         let mask: NSEvent.EventTypeMask = [
             .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
@@ -103,9 +170,13 @@ public final class CursorOverlayTracker {
         shapeTimer = nil
         if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
         if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
+        if lastProjected.visible {
+            onPositionChange?(CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero))
+        }
         virtualIDs = []
         paneRectsPx = []
         cachedVirtualBounds = []
+        lastCursorSeed = nil
         lastShapeHash = nil
         lastProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
     }
@@ -116,32 +187,66 @@ public final class CursorOverlayTracker {
         emitCurrentPosition(force: true)
     }
 
-    private func pollCursorShape() {
+    /// Re-projects immediately after a programmatic `CGWarpMouseCursorPosition` (which does not emit NSEvent.mouseMoved).
+    public func refreshPosition(explicitCGPoint: CGPoint? = nil) {
+        if let pt = explicitCGPoint {
+            emitProjected(cgPoint: pt, force: true)
+        } else {
+            emitCurrentPosition(force: true)
+        }
+    }
+
+    private func pollCursorShape(force: Bool) {
+        // Respect macOS cursor hiding (typing in text fields, fullscreen video playback, games).
+        let sysVisible = CursorSeedBridge.isVisible
+        if sysVisible != lastSystemVisible {
+            lastSystemVisible = sysVisible
+            emitCurrentPosition(force: true)
+        }
+        guard sysVisible else { return }
+
+        // Fast zero-allocation path: skip NSCursor.currentSystem completely when the kernel cursor seed is unchanged.
+        if let seedFn = CursorSeedBridge.currentSeed {
+            let seed = seedFn()
+            if !force && seed == lastCursorSeed { return }
+            lastCursorSeed = seed
+        }
+
         let cursor = NSCursor.currentSystem ?? NSCursor.arrow
         let img = cursor.image
         let hot = cursor.hotSpot
         let sizePt = img.size
         guard sizePt.width > 0, sizePt.height > 0 else { return }
 
-        guard let tiff = img.tiffRepresentation else { return }
-        var hasher = Hasher()
-        hasher.combine(tiff)
-        hasher.combine(Int((hot.x * 10).rounded()))
-        hasher.combine(Int((hot.y * 10).rounded()))
-        hasher.combine(Int((sizePt.width * 10).rounded()))
-        hasher.combine(Int((sizePt.height * 10).rounded()))
-        let h = hasher.finalize()
-        guard h != lastShapeHash else { return }
-        lastShapeHash = h
-
-        // Pick the highest-resolution representation for crisp Retina cursor rendering.
+        // Pick the highest-resolution bitmap rep for crisp Retina cursor rendering; fall back to 2x CTM rasterization
+        // for PDF/vector cursor representations so they never look blurry.
         let reps = img.representations.compactMap { $0 as? NSBitmapImageRep }
+        let bestRep = reps.max(by: { $0.pixelsWide < $1.pixelsWide })
+
+        if CursorSeedBridge.currentSeed == nil {
+            var hasher = Hasher()
+            if let rep = bestRep, let data = rep.bitmapData {
+                let len = min(rep.bytesPerRow * rep.pixelsHigh, 65536)
+                hasher.combine(bytes: UnsafeRawBufferPointer(start: data, count: len))
+            } else if let tiff = img.tiffRepresentation {
+                hasher.combine(tiff)
+            }
+            hasher.combine(Int((hot.x * 10).rounded()))
+            hasher.combine(Int((hot.y * 10).rounded()))
+            hasher.combine(Int((sizePt.width * 10).rounded()))
+            hasher.combine(Int((sizePt.height * 10).rounded()))
+            let h = hasher.finalize()
+            if !force && h == lastShapeHash { return }
+            lastShapeHash = h
+        }
+
         let cgImage: CGImage?
-        if let best = reps.max(by: { $0.pixelsWide < $1.pixelsWide }) {
-            cgImage = best.cgImage
+        if let bestRep, let cg = bestRep.cgImage {
+            cgImage = cg
         } else {
             var rect = NSRect(origin: .zero, size: sizePt)
-            cgImage = img.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+            let hints: [NSImageRep.HintKey: Any] = [.ctm: AffineTransform(scale: 2.0)]
+            cgImage = img.cgImage(forProposedRect: &rect, context: nil, hints: hints)
         }
         guard let cgImage else { return }
 
@@ -156,14 +261,23 @@ public final class CursorOverlayTracker {
         let cocoa = NSEvent.mouseLocation
         let h = cachedPrimaryHeight > 0 ? cachedPrimaryHeight : CGDisplayBounds(CGMainDisplayID()).height
         let cgPoint = CGPoint(x: cocoa.x, y: h - cocoa.y)
+        emitProjected(cgPoint: cgPoint, force: force)
+    }
 
-        let projected = CursorCanvasProjector.project(
-            cgPoint: cgPoint,
-            virtualBounds: cachedVirtualBounds,
-            paneRectsPx: paneRectsPx,
-            cursorSizePt: currentSizePt,
-            hotSpotPt: currentHotSpotPt
-        )
+    private func emitProjected(cgPoint: CGPoint, force: Bool) {
+        guard !cachedVirtualBounds.isEmpty else { return }
+        let projected: CursorCanvasProjector.ProjectedCursor
+        if !CursorSeedBridge.isVisible {
+            projected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
+        } else {
+            projected = CursorCanvasProjector.project(
+                cgPoint: cgPoint,
+                virtualBounds: cachedVirtualBounds,
+                paneRectsPx: paneRectsPx,
+                cursorSizePt: currentSizePt,
+                hotSpotPt: currentHotSpotPt
+            )
+        }
         if force || projected != lastProjected {
             lastProjected = projected
             onPositionChange?(projected)

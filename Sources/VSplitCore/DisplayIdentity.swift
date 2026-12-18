@@ -199,23 +199,42 @@ public enum DisplayEnumerator {
         }
     }
 
-    /// Detects the monitor's true native physical panel pixel dimensions (the largest 1:1 non-HiDPI mode
-    /// reported by the display). Prevents oversampling a 5120x1440 panel at 7680x2160 during scaled HiDPI modes.
+    /// Detects the monitor's true native physical panel pixel dimensions.
+    /// Prefers modes tagged with `kDisplayModeNativeFlag` (accurate on Apple Studio Display 5K, Pro Display XDR 6K,
+    /// built-in MacBook Liquid Retina XDR, and 49"/57" ultrawides in scaled HiDPI), falling back safely to the
+    /// current mode's pixels so Retina panels are never accidentally capped down to 1× logical resolution.
     private static func detectNativePanelPixels(
         displayID: CGDirectDisplayID,
         fallbackW: Int,
         fallbackH: Int
     ) -> (width: Int, height: Int) {
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(displayID, opts) as? [CGDisplayMode] else {
+        guard let modes = CGDisplayCopyAllDisplayModes(displayID, opts) as? [CGDisplayMode], !modes.isEmpty else {
             return (fallbackW, fallbackH)
         }
-        // Physical panel native resolution is reported as the highest non-HiDPI mode where width == pixelWidth.
+
+        // 1. Hardware-flagged native panel modes (IOKit kDisplayModeNativeFlag = 0x02000000).
+        let nativeFlag: UInt32 = 0x0200_0000
+        let defaultFlag: UInt32 = 0x0000_0004
+        let nativeModes = modes.filter { ($0.ioFlags & nativeFlag) != 0 }
+        if let bestNative = nativeModes.max(by: { ($0.pixelWidth * $0.pixelHeight) < ($1.pixelWidth * $1.pixelHeight) }),
+           bestNative.pixelWidth > 0, bestNative.pixelHeight > 0 {
+            return (bestNative.pixelWidth, bestNative.pixelHeight)
+        }
+
+        // 2. Fallback: largest 1:1 mode, but never lower than the display's default mode pixel count (protects Retina panels).
+        let defaultMax = modes
+            .filter { ($0.ioFlags & defaultFlag) != 0 }
+            .max(by: { ($0.pixelWidth * $0.pixelHeight) < ($1.pixelWidth * $1.pixelHeight) })
+        let minAllowedArea = (defaultMax?.pixelWidth ?? 0) * (defaultMax?.pixelHeight ?? 0)
+
         let oneToOne = modes.filter { $0.width == $0.pixelWidth && $0.height == $0.pixelHeight }
         if let best = oneToOne.max(by: { ($0.pixelWidth * $0.pixelHeight) < ($1.pixelWidth * $1.pixelHeight) }),
-           best.pixelWidth > 0, best.pixelHeight > 0 {
+           best.pixelWidth > 0, best.pixelHeight > 0,
+           best.pixelWidth * best.pixelHeight >= minAllowedArea {
             return (best.pixelWidth, best.pixelHeight)
         }
+
         return (fallbackW, fallbackH)
     }
 }

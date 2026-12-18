@@ -211,7 +211,8 @@ public struct SplitPaneSpec: Equatable, Sendable {
 
 public enum SplitPlanner {
     /// Minimum logical height (in points) for a vertical grid pane (e.g., 2×2 Quad or Main + 2 Stacked).
-    public static let minPanePointHeight: Int = 360
+    /// 480 pt permits 1080 pt (540 pt/pane) and 1440 pt (720 pt/pane) while rejecting unusable cramped panes.
+    public static let minPanePointHeight: Int = 480
 
     /// Computes exact, 8-point aligned 1D or 2D virtual display panes for a physical display and split layout.
     /// Guarantees pane point rects tile `pointWidth × pointHeight` strictly without gaps, and pixel viewports
