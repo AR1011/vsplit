@@ -1,0 +1,738 @@
+import AppKit
+import Carbon.HIToolbox
+import Combine
+import CoreGraphics
+import CVirtualDisplay
+import Foundation
+import IOKit.pwr_mgt
+import SwiftUI
+import VSplitCore
+import VSplitUI
+
+// MARK: - Global Carbon Hotkeys (requires no Accessibility permission)
+
+final class GlobalHotKeys {
+    private var handlerRef: EventHandlerRef?
+    private var refs: [EventHotKeyRef] = []
+    private let onToggleSplit: () -> Void
+    private let onToggleStats: () -> Void
+
+    init(onToggleSplit: @escaping () -> Void, onToggleStats: @escaping () -> Void) {
+        self.onToggleSplit = onToggleSplit
+        self.onToggleStats = onToggleStats
+        install()
+    }
+
+    deinit {
+        for r in refs { UnregisterEventHotKey(r) }
+        if let h = handlerRef { RemoveEventHandler(h) }
+    }
+
+    private static let hotKeySignature = OSType(0x5653_504C) // 'VSPL'
+
+    private func install() {
+        var eventSpec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let status = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, event, userData -> OSStatus in
+                guard let userData, let event else { return OSStatus(eventNotHandledErr) }
+                var hkID = EventHotKeyID()
+                let err = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hkID
+                )
+                guard err == noErr else { return err }
+                guard hkID.signature == GlobalHotKeys.hotKeySignature else { return OSStatus(eventNotHandledErr) }
+                let me = Unmanaged<GlobalHotKeys>.fromOpaque(userData).takeUnretainedValue()
+                DispatchQueue.main.async {
+                    if hkID.id == 1 { me.onToggleSplit() }
+                    if hkID.id == 2 { me.onToggleStats() }
+                }
+                return noErr
+            },
+            1,
+            &eventSpec,
+            selfPtr,
+            &handlerRef
+        )
+        guard status == noErr else {
+            Log.warn("hotkeys: InstallEventHandler failed (\(status))")
+            return
+        }
+
+        let mods = UInt32(controlKey | optionKey | shiftKey)
+        let signature = Self.hotKeySignature
+
+        // Ctrl+Opt+Shift+V -> Toggle Split
+        var ref1: EventHotKeyRef?
+        let id1 = EventHotKeyID(signature: signature, id: 1)
+        let st1 = RegisterEventHotKey(UInt32(kVK_ANSI_V), mods, id1, GetApplicationEventTarget(), 0, &ref1)
+        if st1 == noErr, let ref1 {
+            refs.append(ref1)
+        } else {
+            Log.warn("hotkeys: failed to register Ctrl+Opt+Shift+V (status \(st1)); another app may own this shortcut")
+        }
+
+        // Ctrl+Opt+Shift+S -> Toggle Stats HUD
+        var ref2: EventHotKeyRef?
+        let id2 = EventHotKeyID(signature: signature, id: 2)
+        let st2 = RegisterEventHotKey(UInt32(kVK_ANSI_S), mods, id2, GetApplicationEventTarget(), 0, &ref2)
+        if st2 == noErr, let ref2 {
+            refs.append(ref2)
+        } else {
+            Log.warn("hotkeys: failed to register Ctrl+Opt+Shift+S (status \(st2)); another app may own this shortcut")
+        }
+    }
+}
+
+// MARK: - App Delegate
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var manager: SplitManager!
+    private var statusItem: NSStatusItem!
+    private var panelController: StatusPanelController!
+    private var settingsController: SettingsWindowController!
+    private var hotKeys: GlobalHotKeys?
+    private var stateCancellable: AnyCancellable?
+    private var sigIntSource: DispatchSourceSignal?
+    private var sigTermSource: DispatchSourceSignal?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Single-instance guard: avoid two VSplit instances fighting over virtual displays and topology.
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { $0.processIdentifier != myPID && !$0.isTerminated }
+            if !others.isEmpty {
+                Log.info("VSplit is already running (pid=\(others[0].processIdentifier)); exiting duplicate instance")
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
+        Log.info("VSplit starting (pid=\(ProcessInfo.processInfo.processIdentifier))")
+
+        installMainMenu()
+
+        manager = SplitManager()
+        manager.overlayViewFactory = { mgr in
+            PassthroughHostingView(rootView: StatsOverlayView(manager: mgr))
+        }
+
+        settingsController = SettingsWindowController(manager: manager)
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        updateStatusIcon(active: false)
+
+        let actions = MenuBarActions(
+            openSettings: { [weak self] in self?.settingsController.show() },
+            quit: { NSApp.terminate(nil) }
+        )
+        panelController = StatusPanelController(item: statusItem, manager: manager, actions: actions)
+        panelController.shouldHideOnDismiss = { [weak self] in
+            !(self?.settingsController.isVisible ?? false)
+        }
+
+        stateCancellable = manager.$state
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] newState in
+                self?.updateStatusIcon(active: newState.isActive)
+            }
+
+        hotKeys = GlobalHotKeys(
+            onToggleSplit: { [weak self] in self?.manager.toggleSplit() },
+            onToggleStats: { [weak self] in self?.manager.toggleStatsOverlay() }
+        )
+
+        installSignalHandlers()
+
+        // Evaluate auto-split rules shortly after launch once WindowServer and NSScreen settle.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.manager.evaluateAutoSplit()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Log.info("VSplit terminating; cleaning up virtual displays")
+        manager?.shutdown()
+    }
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        let prefs = NSMenuItem(title: "Settings…", action: #selector(openSettingsFromMenu), keyEquivalent: ",")
+        prefs.target = self
+        appMenu.addItem(prefs)
+        appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "Quit VSplit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func openSettingsFromMenu() {
+        settingsController?.show()
+    }
+
+    private func installSignalHandlers() {
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        let sInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        sInt.setEventHandler { NSApp.terminate(nil) }
+        sInt.resume()
+        sigIntSource = sInt
+
+        let sTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        sTerm.setEventHandler { NSApp.terminate(nil) }
+        sTerm.resume()
+        sigTermSource = sTerm
+    }
+
+    private func updateStatusIcon(active: Bool) {
+        guard let button = statusItem.button else { return }
+        button.image = Self.makeMenuBarIcon(active: active)
+        button.image?.isTemplate = true
+        button.toolTip = active ? "VSplit — Split Active" : "VSplit"
+    }
+
+    /// Crisp vector template icon showing an ultrawide frame divided vertically.
+    private static func makeMenuBarIcon(active: Bool) -> NSImage {
+        let size = NSSize(width: 20, height: 18)
+        let img = NSImage(size: size, flipped: false) { _ in
+            NSColor.labelColor.setStroke()
+            NSColor.labelColor.setFill()
+
+            let frame = NSRect(x: 1.5, y: 4.0, width: 17.0, height: 10.5)
+            let outline = NSBezierPath(roundedRect: frame, xRadius: 2.2, yRadius: 2.2)
+            outline.lineWidth = 1.4
+            outline.stroke()
+
+            // Center split divider
+            let midX = frame.midX
+            let div = NSBezierPath()
+            div.move(to: NSPoint(x: midX, y: frame.minY + 0.5))
+            div.line(to: NSPoint(x: midX, y: frame.maxY - 0.5))
+            div.lineWidth = 1.4
+            div.stroke()
+
+            if active {
+                let leftFill = NSRect(x: frame.minX + 2.0, y: frame.minY + 2.0, width: (frame.width / 2) - 3.2, height: frame.height - 4.0)
+                let rightFill = NSRect(x: midX + 1.2, y: frame.minY + 2.0, width: (frame.width / 2) - 3.2, height: frame.height - 4.0)
+                NSBezierPath(roundedRect: leftFill, xRadius: 0.9, yRadius: 0.9).fill()
+                NSColor.labelColor.withAlphaComponent(0.55).setFill()
+                NSBezierPath(roundedRect: rightFill, xRadius: 0.9, yRadius: 0.9).fill()
+            }
+
+            // Minimal monitor stand
+            let stand = NSBezierPath()
+            stand.move(to: NSPoint(x: 7.5, y: 2.0))
+            stand.line(to: NSPoint(x: 12.5, y: 2.0))
+            stand.lineWidth = 1.4
+            stand.lineCapStyle = .round
+            stand.stroke()
+
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+}
+
+// MARK: - CLI Diagnostic & Self-Test Modes
+
+private enum CLIMode {
+    static func handleIfNeeded() -> Bool {
+        let args = Array(CommandLine.arguments.dropFirst())
+        guard let first = args.first, first.hasPrefix("-") else { return false }
+
+        switch first {
+        case "--help", "-h":
+            print("""
+            VSplit — Split a single ultrawide monitor into independent macOS virtual displays.
+
+            Usage:
+              VSplit                               Launch the menu bar app
+              VSplit --list-displays               Print connected physical displays & permissions
+              VSplit --test-split <layout> [opts]  Run a timed live split test and print FPS/latency stats
+                --duration <sec>                   Test duration in seconds (default: 6)
+                --simulate-ultrawide <WxH@Hz>      Create a simulated ultrawide target (e.g. 5120x1440@60 or 7680x2160@120)
+                --hidpi                            Run the simulated ultrawide at 2x Retina HiDPI
+                --animate                          Show an animated window on each virtual display to drive capture FPS
+                --vsync                            Enable VSync on CAMetalLayer during the test
+                --synthetic-benchmark              Verify virtual displays + topology + Metal compositor without ScreenCaptureKit
+            """)
+            return true
+
+        case "--list-displays":
+            printDisplays()
+            return true
+
+        case "--test-split":
+            let layoutStr = args.count > 1 ? args[1] : "50/50"
+            guard let layout = SplitLayout.parse(layoutStr), layout.isSplit else {
+                fputs("Invalid layout: \(layoutStr)\n", stderr)
+                exit(2)
+            }
+            var duration: Double = 6.0
+            var simSpec: (w: Int, h: Int, hz: Double)?
+            var simHiDPI = false
+            var animate = false
+            var vsync = false
+            var syntheticBench = false
+            var i = 2
+            while i < args.count {
+                switch args[i] {
+                case "--duration":
+                    if i + 1 < args.count, let d = Double(args[i + 1]) { duration = d; i += 1 }
+                case "--simulate-ultrawide":
+                    if i + 1 < args.count { simSpec = parseSimSpec(args[i + 1]); i += 1 }
+                case "--hidpi":
+                    simHiDPI = true
+                case "--animate":
+                    animate = true
+                case "--vsync":
+                    vsync = true
+                case "--synthetic-benchmark":
+                    syntheticBench = true
+                default:
+                    break
+                }
+                i += 1
+            }
+            if syntheticBench {
+                runSyntheticBenchmark(layout: layout, duration: duration, simSpec: simSpec, simHiDPI: simHiDPI, vsync: vsync)
+            } else {
+                runTestSplit(layout: layout, duration: duration, simSpec: simSpec, simHiDPI: simHiDPI, animate: animate, vsync: vsync)
+            }
+            return true
+
+        default:
+            return false
+        }
+    }
+
+    private static func parseSimSpec(_ str: String) -> (Int, Int, Double)? {
+        let parts = str.split(separator: "@")
+        let dims = parts[0].lowercased().split(separator: "x")
+        guard dims.count == 2,
+              let w = Int(dims[0]), let h = Int(dims[1]),
+              w >= 640, h >= 480, w <= 16384, h <= 16384 else { return nil }
+        let hz = parts.count > 1 ? (Double(parts[1]) ?? 60.0) : 60.0
+        guard hz >= 24.0 && hz <= 480.0 else { return nil }
+        return (w, h, hz)
+    }
+
+    private static func printDisplays() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        print("Screen Recording permission: \(Permissions.hasScreenRecording ? "GRANTED" : "NOT GRANTED")")
+        print("Accessibility permission:    \(Permissions.hasAccessibility ? "GRANTED" : "NOT GRANTED")")
+        let displays = DisplayEnumerator.physicalDisplays()
+        print("Physical displays (\(displays.count)):")
+        for d in displays {
+            let tag = d.isBuiltIn ? "built-in" : (d.isUltrawide ? "ULTRAWIDE" : "external")
+            print("  id=\(d.displayID) [\(tag)] \"\(d.name)\" \(d.resolutionSummary) (\(d.pointSummary), aspect=\(String(format: "%.2f", d.aspectRatio)), origin=(\(Int(d.bounds.minX)),\(Int(d.bounds.minY))), uuid=\(d.uuid))")
+        }
+    }
+
+    private static func runSyntheticBenchmark(
+        layout: SplitLayout,
+        duration: Double,
+        simSpec: (w: Int, h: Int, hz: Double)?,
+        simHiDPI: Bool,
+        vsync: Bool
+    ) {
+        Log.echoToStderr = true
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        let spec = simSpec ?? (w: 7680, h: 2160, hz: 120.0)
+        let scale = simHiDPI ? 2 : 1
+        let pointW = spec.w / scale
+        let pointH = spec.h / scale
+
+        let desc = CGVirtualDisplayDescriptor()
+        desc.queue = DispatchQueue.global(qos: .userInteractive)
+        desc.name = "Simulated Ultrawide"
+        desc.maxPixelsWide = UInt32(spec.w)
+        desc.maxPixelsHigh = UInt32(spec.h)
+        desc.sizeInMillimeters = CGSize(width: 1396, height: 393)
+        desc.vendorID = 0x5654
+        desc.productID = 0x9999
+        desc.serialNum = 0x0001
+        var wakeAssertion: IOPMAssertionID = 0
+        if IOPMAssertionDeclareUserActivity("VSplit benchmark wake" as CFString, kIOPMUserActiveLocal, &wakeAssertion) == kIOReturnSuccess,
+           wakeAssertion != 0 {
+            IOPMAssertionRelease(wakeAssertion)
+        }
+
+        guard let simDisplay = CGVirtualDisplay(descriptor: desc) else {
+            fputs("ERROR: CGVirtualDisplay init failed for simulated ultrawide\n", stderr)
+            exit(1)
+        }
+        let s = CGVirtualDisplaySettings()
+        s.hiDPI = simHiDPI ? 1 : 0
+        var simModes = [CGVirtualDisplayMode(width: UInt32(pointW), height: UInt32(pointH), refreshRate: spec.hz)]
+        if abs(spec.hz - 60.0) >= 1.0 {
+            simModes.append(CGVirtualDisplayMode(width: UInt32(pointW), height: UInt32(pointH), refreshRate: 60.0))
+        }
+        s.modes = simModes
+        guard simDisplay.apply(s) else {
+            fputs("ERROR: applySettings failed for simulated ultrawide\n", stderr)
+            exit(1)
+        }
+        let simID = simDisplay.displayID
+        print("Created simulated physical ultrawide id=\(simID) \(spec.w)x\(spec.h) @\(scale)x \(Int(spec.hz))Hz")
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+            var cnt: UInt32 = 0
+            CGGetOnlineDisplayList(16, &ids, &cnt)
+            for id in ids.prefix(Int(cnt)) {
+                print("  online display id=\(id) active=\(CGDisplayIsActive(id)) asleep=\(CGDisplayIsAsleep(id)) mirrors=\(CGDisplayMirrorsDisplay(id)) vendor=0x\(String(CGDisplayVendorNumber(id), radix: 16)) bounds=\(CGDisplayBounds(id))")
+            }
+
+            // Explicitly pick high refresh mode on the simulated physical monitor too.
+            let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+            if let modes = CGDisplayCopyAllDisplayModes(simID, opts) as? [CGDisplayMode],
+               let best = modes.first(where: { $0.width == pointW && $0.height == pointH && $0.pixelWidth == spec.w && abs($0.refreshRate - spec.hz) < 1.5 }) {
+                var cfg: CGDisplayConfigRef?
+                if CGBeginDisplayConfiguration(&cfg) == .success {
+                    CGConfigureDisplayWithDisplayMode(cfg, simID, best, nil)
+                    CGCompleteDisplayConfiguration(cfg, .forSession)
+                }
+            }
+
+            let list = DisplayEnumerator.physicalDisplays(includingSimulated: simID)
+            guard let target = list.first(where: { $0.displayID == simID }) else {
+                fputs("ERROR: simulated ultrawide id=\(simID) not found in DisplayEnumerator (found \(list.map(\.displayID)))\n", stderr)
+                _ = simDisplay
+                exit(1)
+            }
+            print("Enumerated target: \"\(target.name)\" \(target.resolutionSummary) (\(target.pointSummary)) ultrawide=\(target.isUltrawide)")
+
+            let panes = SplitPlanner.plan(
+                pointWidth: target.pointWidth,
+                pointHeight: target.pointHeight,
+                canvasPixelWidth: target.pixelWidth,
+                canvasPixelHeight: target.pixelHeight,
+                scale: target.backingScale,
+                refreshRate: target.refreshRate,
+                physicalSizeMM: target.sizeInMillimeters,
+                layout: layout
+            )
+            let vset = VirtualDisplaySet()
+            guard let virtuals = vset.create(specs: panes) else {
+                fputs("ERROR: failed to create split virtual displays\n", stderr)
+                _ = simDisplay
+                exit(1)
+            }
+
+            let topology = DisplayTopology()
+            let cursorGuard = CursorGuard()
+
+            vset.waitUntilReady(minDelay: 0.3, timeout: 4.0) {
+                for vd in virtuals { vd.selectBestMode() }
+                let topoOK = topology.applySplitArrangement(physical: target, virtuals: virtuals)
+                print("Topology applied: \(topoOK)")
+                print("  Physical parked bounds: \(CGDisplayBounds(target.displayID))")
+                for vd in virtuals {
+                    let m = CGDisplayCopyDisplayMode(vd.displayID)
+                    print("  Virtual '\(vd.spec.name)' id=\(vd.displayID) bounds=\(CGDisplayBounds(vd.displayID)) mode=\(m?.width ?? 0)x\(m?.height ?? 0) px=\(m?.pixelWidth ?? 0)x\(m?.pixelHeight ?? 0) @\(Int((m?.refreshRate ?? 0).rounded()))Hz")
+                }
+
+                // Verify CursorGuard rescues cursor if placed on parked physical display.
+                let pb = CGDisplayBounds(target.displayID)
+                CGWarpMouseCursorPosition(CGPoint(x: pb.midX, y: pb.midY))
+                cursorGuard.start(physicalID: target.displayID, virtualIDs: virtuals.map(\.displayID))
+                let afterCursor = CGEvent(source: nil)?.location ?? .zero
+                let rescued = virtuals.contains(where: { CGDisplayBounds($0.displayID).contains(afterCursor) })
+                print("CursorGuard rescue test: cursor=\(afterCursor) insideVirtual=\(rescued)")
+
+                // Spin up real MetalCompositor + CanvasWindow and feed zero-copy IOSurface BGRA frames at target Hz.
+                guard let comp = MetalCompositor(
+                    canvasSizePx: CGSize(width: target.pixelWidth, height: target.pixelHeight),
+                    paneRectsPx: panes.map(\.canvasRectPx),
+                    refreshRate: target.refreshRate,
+                    colorSpace: CGDisplayCopyColorSpace(target.displayID),
+                    displaySyncEnabled: vsync,
+                    tenBit: false,
+                    showSeamDivider: true
+                ) else {
+                    fputs("ERROR: MetalCompositor init failed\n", stderr)
+                    exit(1)
+                }
+
+                let window = CanvasWindow(physicalDisplayID: target.displayID, compositor: comp)
+                window.syncToPhysicalScreen()
+
+                // Allocate one IOSurface-backed BGRA pixel buffer per pane.
+                var paneBufs: [CVPixelBuffer] = []
+                for p in panes {
+                    var pbOut: CVPixelBuffer?
+                    let attrs: [CFString: Any] = [
+                        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                        kCVPixelBufferWidthKey: p.pixelWidth,
+                        kCVPixelBufferHeightKey: p.pixelHeight,
+                        kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+                        kCVPixelBufferMetalCompatibilityKey: true,
+                    ]
+                    CVPixelBufferCreate(nil, p.pixelWidth, p.pixelHeight, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOut)
+                    if let buf = pbOut { paneBufs.append(buf) }
+                }
+
+                var samples: [CompositorStats] = []
+                comp.onStats = { st in
+                    samples.append(st)
+                    print(String(
+                        format: "metal-bench: composite=%.1f fps panes=[%@] glass-latency=%.2f ms (p95 %.2f ms) dropped=%d",
+                        st.compositeFPS,
+                        st.paneFPS.map { String(format: "%.1f", $0) }.joined(separator: ", "),
+                        st.medianLatencyMs,
+                        st.p95LatencyMs,
+                        st.droppedFrames
+                    ))
+                }
+
+                let targetHz = max(30.0, target.refreshRate)
+                let feedTimer = DispatchSource.makeTimerSource(flags: .strict, queue: DispatchQueue.global(qos: .userInteractive))
+                feedTimer.schedule(deadline: .now(), repeating: .nanoseconds(Int(1_000_000_000.0 / targetHz)), leeway: .microseconds(250))
+                feedTimer.setEventHandler {
+                    let t = CACurrentMediaTime()
+                    for (idx, buf) in paneBufs.enumerated() {
+                        comp.submitFrame(paneIndex: idx, pixelBuffer: buf, capturedSec: t)
+                    }
+                }
+                feedTimer.resume()
+
+                DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
+                    feedTimer.cancel()
+                    cursorGuard.stop()
+                    comp.stop()
+                    window.orderOut(nil)
+                    window.close()
+                    vset.destroyAll()
+                    topology.restorePhysicalOrigin(displayID: target.displayID)
+
+                    let valid = samples.filter { $0.compositeFPS > 0 }
+                    if !valid.isEmpty {
+                        let avgFPS = valid.map(\.compositeFPS).reduce(0, +) / Double(valid.count)
+                        let avgMed = valid.map(\.medianLatencyMs).reduce(0, +) / Double(valid.count)
+                        let avgP95 = valid.map(\.p95LatencyMs).reduce(0, +) / Double(valid.count)
+                        print(String(format: "SUMMARY (%dx%d %@ vsync=%@): avg=%.1f fps, median=%.2f ms, p95=%.2f ms",
+                                     target.pixelWidth, target.pixelHeight, layout.shortTitle, vsync ? "on" : "off",
+                                     avgFPS, avgMed, avgP95))
+                    }
+                    withExtendedLifetime(simDisplay) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                            NSApp.terminate(nil)
+                        }
+                    }
+                }
+            }
+        }
+
+        app.run()
+    }
+
+    private static func runTestSplit(
+        layout: SplitLayout,
+        duration: Double,
+        simSpec: (w: Int, h: Int, hz: Double)?,
+        simHiDPI: Bool,
+        animate: Bool,
+        vsync: Bool
+    ) {
+        Log.echoToStderr = true
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        var simDisplay: CGVirtualDisplay?
+        var simulatedID: CGDirectDisplayID?
+
+        if let sim = simSpec {
+            let scale = simHiDPI ? 2 : 1
+            let pointW = sim.w / scale
+            let pointH = sim.h / scale
+            let desc = CGVirtualDisplayDescriptor()
+            desc.queue = DispatchQueue.global(qos: .userInteractive)
+            desc.name = "Simulated Ultrawide"
+            desc.maxPixelsWide = UInt32(sim.w)
+            desc.maxPixelsHigh = UInt32(sim.h)
+            desc.sizeInMillimeters = CGSize(width: 1390, height: 390)
+            desc.vendorID = 0x5654 // Distinct from VSplit's own 0x5653 so it acts like a physical monitor
+            desc.productID = 0x9999
+            desc.serialNum = 0x0001
+            guard let vd = CGVirtualDisplay(descriptor: desc) else {
+                fputs("Failed to create simulated ultrawide display\n", stderr)
+                exit(1)
+            }
+            let s = CGVirtualDisplaySettings()
+            s.hiDPI = simHiDPI ? 1 : 0
+            s.modes = [CGVirtualDisplayMode(width: UInt32(pointW), height: UInt32(pointH), refreshRate: sim.hz)]
+            guard vd.apply(s) else {
+                fputs("Failed to apply settings to simulated ultrawide display\n", stderr)
+                exit(1)
+            }
+            simDisplay = vd
+            simulatedID = vd.displayID
+            print("Created simulated physical ultrawide id=\(vd.displayID) \(sim.w)x\(sim.h) @\(scale)x \(Int(sim.hz))Hz")
+            Thread.sleep(forTimeInterval: 0.7)
+        }
+
+        var cfg = VSplitConfig()
+        cfg.displaySyncEnabled = vsync
+        cfg.showStatsOverlay = false
+        cfg.gatherWindowsOnActivate = false
+
+        @MainActor final class TestRunState {
+            var testWindows: [NSWindow] = []
+            var animTimer: Timer?
+            var statsSamples: [CompositorStats] = []
+            var startedAnim = false
+        }
+
+        DispatchQueue.main.async {
+            let runState = TestRunState()
+            let mgr = SplitManager(config: cfg)
+            mgr.simulatedPhysicalID = simulatedID
+            mgr.refreshDisplays()
+
+            guard let target = (simulatedID != nil
+                                ? mgr.physicalDisplays.first(where: { $0.displayID == simulatedID })
+                                : mgr.physicalDisplays.first) else {
+                fputs("No target physical display found\n", stderr)
+                _ = simDisplay
+                exit(1)
+            }
+
+            print("Target display: \"\(target.name)\" id=\(target.displayID) \(target.resolutionSummary) (\(target.pointSummary))")
+            mgr.activate(display: target, layout: layout, saveProfile: false)
+
+            // Wait for activation, optionally spin up animated stress views on each virtual display.
+            let poll = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { t in
+                MainActor.assumeIsolated {
+                    if case .active(let info) = mgr.state {
+                        if animate && !runState.startedAnim {
+                            runState.startedAnim = true
+                            for vid in info.virtualDisplayIDs {
+                                let b = CGDisplayBounds(vid)
+                                let primaryH = CGDisplayBounds(CGMainDisplayID()).height
+                                let rect = NSRect(x: b.minX + 40, y: primaryH - b.maxY + 40, width: min(600, b.width - 80), height: min(400, b.height - 80))
+                                let w = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+                                w.title = "VSplit Load Test (\(vid))"
+                                let v = AnimatedLoadView(frame: NSRect(origin: .zero, size: rect.size))
+                                w.contentView = v
+                                w.orderFrontRegardless()
+                                runState.testWindows.append(w)
+                            }
+                            runState.animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120.0, repeats: true) { _ in
+                                MainActor.assumeIsolated {
+                                    for w in runState.testWindows { (w.contentView as? AnimatedLoadView)?.step() }
+                                }
+                            }
+                        }
+                        if mgr.stats.compositeFPS > 0 && runState.statsSamples.last != mgr.stats {
+                            runState.statsSamples.append(mgr.stats)
+                            let s = mgr.stats
+                            print(String(
+                                format: "stats: composite=%.1f fps panes=[%@] latency=%.2f ms (p95 %.2f ms) dropped=%d",
+                                s.compositeFPS,
+                                s.paneFPS.map { String(format: "%.1f", $0) }.joined(separator: ", "),
+                                s.medianLatencyMs,
+                                s.p95LatencyMs,
+                                s.droppedFrames
+                            ))
+                        }
+                    } else if case .needsScreenRecording = mgr.state {
+                        fputs("ERROR: Screen Recording permission is not granted for this process.\n", stderr)
+                        t.invalidate()
+                        mgr.deactivate(restoreOrigin: true, clearStandby: true)
+                        _ = simDisplay
+                        exit(3)
+                    } else if case .error(let msg) = mgr.state {
+                        fputs("ERROR: \(msg)\n", stderr)
+                        t.invalidate()
+                        mgr.deactivate(restoreOrigin: true, clearStandby: true)
+                        _ = simDisplay
+                        exit(1)
+                    }
+                }
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration + 1.5) {
+                poll.invalidate()
+                runState.animTimer?.invalidate()
+                for w in runState.testWindows { w.close() }
+                runState.testWindows.removeAll()
+
+                if case .active(let info) = mgr.state {
+                    print("\n=== Final Topology ===")
+                    print("Physical parked bounds: \(CGDisplayBounds(info.physical.displayID))")
+                    for vid in info.virtualDisplayIDs {
+                        let m = CGDisplayCopyDisplayMode(vid)
+                        print("Virtual \(vid): bounds=\(CGDisplayBounds(vid)) mode=\(m?.width ?? 0)x\(m?.height ?? 0)px=\(m?.pixelWidth ?? 0)x\(m?.pixelHeight ?? 0)@\(Int((m?.refreshRate ?? 0).rounded()))Hz")
+                    }
+                }
+                if !runState.statsSamples.isEmpty {
+                    let avgFPS = runState.statsSamples.map(\.compositeFPS).reduce(0, +) / Double(runState.statsSamples.count)
+                    let avgLat = runState.statsSamples.map(\.medianLatencyMs).reduce(0, +) / Double(runState.statsSamples.count)
+                    print(String(format: "Summary (%d samples): avg composite=%.1f fps, avg median latency=%.2f ms", runState.statsSamples.count, avgFPS, avgLat))
+                }
+                mgr.deactivate(restoreOrigin: true, clearStandby: true)
+                _ = simDisplay
+                simDisplay = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+
+        app.run()
+    }
+}
+
+private final class AnimatedLoadView: NSView {
+    private var tick: CGFloat = 0
+
+    func step() {
+        tick += 1
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(calibratedHue: (tick.truncatingRemainder(dividingBy: 360)) / 360.0, saturation: 0.55, brightness: 0.25, alpha: 1).setFill()
+        dirtyRect.fill()
+        let phase = (tick.truncatingRemainder(dividingBy: 120)) / 120.0
+        let box = NSRect(x: phase * (bounds.width - 120), y: bounds.midY - 60, width: 120, height: 120)
+        NSColor.systemOrange.setFill()
+        NSBezierPath(roundedRect: box, xRadius: 16, yRadius: 16).fill()
+    }
+}
+
+// MARK: - Main Entry Point
+
+if !CLIMode.handleIfNeeded() {
+    MainActor.assumeIsolated {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}

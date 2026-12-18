@@ -1,0 +1,194 @@
+import CoreGraphics
+import CVirtualDisplay
+import Foundation
+
+/// A single live virtual display backed by Apple's private CGVirtualDisplay SPI.
+/// The display stays attached to WindowServer for the lifetime of this object.
+public final class VirtualDisplay {
+    public let spec: SplitPaneSpec
+    public let slot: Int
+    private let display: CGVirtualDisplay
+
+    public var displayID: CGDirectDisplayID { display.displayID }
+    public var bounds: CGRect { CGDisplayBounds(displayID) }
+
+    public init?(spec: SplitPaneSpec, slot: Int, wideGamut: Bool = false, onTerminated: ((CGDirectDisplayID) -> Void)? = nil) {
+        self.spec = spec
+        self.slot = slot
+
+        let desc = CGVirtualDisplayDescriptor()
+        desc.queue = DispatchQueue.global(qos: .userInteractive)
+        desc.name = spec.name
+        desc.maxPixelsWide = UInt32(spec.pixelWidth)
+        desc.maxPixelsHigh = UInt32(spec.pixelHeight)
+        desc.sizeInMillimeters = spec.sizeInMillimeters
+        desc.vendorID = VSplitConstants.virtualVendorID
+        desc.productID = VSplitConstants.virtualProductIDBase + UInt32(slot)
+        desc.serialNum = VSplitConstants.virtualSerialBase + UInt32(slot)
+        // Standard Display P3 or sRGB D65 primaries so macOS color-matches virtual displays accurately.
+        if wideGamut {
+            desc.redPrimary = CGPoint(x: 0.680, y: 0.320)
+            desc.greenPrimary = CGPoint(x: 0.265, y: 0.690)
+            desc.bluePrimary = CGPoint(x: 0.150, y: 0.060)
+        } else {
+            desc.redPrimary = CGPoint(x: 0.640, y: 0.330)
+            desc.greenPrimary = CGPoint(x: 0.300, y: 0.600)
+            desc.bluePrimary = CGPoint(x: 0.150, y: 0.060)
+        }
+        desc.whitePoint = CGPoint(x: 0.3127, y: 0.3290)
+        desc.terminationHandler = { _, vd in
+            let id = vd?.displayID ?? 0
+            Log.warn("virtual display '\(spec.name)' (id=\(id)) terminated by WindowServer")
+            onTerminated?(id)
+        }
+
+        guard let vd = CGVirtualDisplay(descriptor: desc) else {
+            Log.error("CGVirtualDisplay init failed for '\(spec.name)' (\(spec.pixelWidth)x\(spec.pixelHeight))")
+            return nil
+        }
+        self.display = vd
+
+        let settings = CGVirtualDisplaySettings()
+        settings.hiDPI = spec.scale > 1 ? 1 : 0
+
+        let hz = spec.refreshRate > 1 ? spec.refreshRate : 60.0
+        var modes: [CGVirtualDisplayMode] = [
+            CGVirtualDisplayMode(
+                width: UInt32(spec.pointWidth),
+                height: UInt32(spec.pointHeight),
+                refreshRate: hz
+            )
+        ]
+        if abs(hz - 60.0) >= 1.0 {
+            modes.append(CGVirtualDisplayMode(
+                width: UInt32(spec.pointWidth),
+                height: UInt32(spec.pointHeight),
+                refreshRate: 60.0
+            ))
+        }
+        settings.modes = modes
+
+        guard vd.apply(settings) else {
+            Log.error("CGVirtualDisplay applySettings failed for '\(spec.name)' (id=\(vd.displayID))")
+            return nil
+        }
+
+        Log.info("virtual display created: '\(spec.name)' id=\(vd.displayID) \(spec.pointWidth)x\(spec.pointHeight)pt @\(spec.scale)x (\(spec.pixelWidth)x\(spec.pixelHeight)px) \(Int(hz.rounded()))Hz")
+    }
+
+    /// Explicitly selects the requested refresh rate and pixel resolution mode.
+    /// macOS often defaults new virtual displays to 60 Hz even when a higher rate is offered.
+    public func selectBestMode() {
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        let modes = (CGDisplayCopyAllDisplayModes(displayID, opts) as? [CGDisplayMode]) ?? []
+        let targetHz = spec.refreshRate > 1 ? spec.refreshRate : 60.0
+
+        let chosen = modes.first { mode in
+            mode.width == spec.pointWidth
+                && mode.height == spec.pointHeight
+                && mode.pixelWidth == spec.pixelWidth
+                && abs(mode.refreshRate - targetHz) < 1.5
+        } ?? modes.first { mode in
+            mode.width == spec.pointWidth
+                && mode.height == spec.pointHeight
+                && mode.pixelWidth == spec.pixelWidth
+        }
+
+        guard let mode = chosen else {
+            let summary = modes.map { "\($0.width)x\($0.height)/\($0.pixelWidth)px@\(Int($0.refreshRate.rounded()))" }
+                .joined(separator: ", ")
+            Log.warn("virtual display id=\(displayID): no exact mode for \(spec.pointWidth)x\(spec.pointHeight)@\(Int(targetHz))Hz (\(spec.pixelWidth)px); available: [\(summary)]")
+            return
+        }
+
+        var cfg: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
+        CGConfigureDisplayWithDisplayMode(cfg, displayID, mode, nil)
+        let st = CGCompleteDisplayConfiguration(cfg, .forSession)
+        Log.info("virtual display id=\(displayID): mode \(mode.width)x\(mode.height) \(mode.pixelWidth)px \(Int(mode.refreshRate.rounded()))Hz -> \(st == .success ? "ok" : "err \(st.rawValue)")")
+    }
+}
+
+/// Manages a set of live virtual displays for the active split session.
+public final class VirtualDisplaySet {
+    public private(set) var displays: [VirtualDisplay] = []
+    private var nextSlot = 0
+
+    public init() {}
+
+    /// Creates virtual displays matching `specs`.
+    /// Creates new ones before releasing old ones if replacing, using non-overlapping slots so EDID serials never clash.
+    @discardableResult
+    public func create(
+        specs: [SplitPaneSpec],
+        wideGamut: Bool = false,
+        onTerminated: ((CGDirectDisplayID) -> Void)? = nil
+    ) -> [VirtualDisplay]? {
+        let old = displays
+        let usedSlots = Set(old.map(\.slot))
+        var created: [VirtualDisplay] = []
+        for spec in specs {
+            while usedSlots.contains(nextSlot % 32) { nextSlot += 1 }
+            let slot = nextSlot % 32
+            nextSlot += 1
+            guard let vd = VirtualDisplay(spec: spec, slot: slot, wideGamut: wideGamut, onTerminated: onTerminated) else {
+                // Creation failed: drop any partially created displays and keep old intact.
+                created.removeAll()
+                return nil
+            }
+            created.append(vd)
+        }
+        displays = created
+        _ = old // explicitly released after new ones exist
+        return created
+    }
+
+    public func destroyAll() {
+        guard !displays.isEmpty else { return }
+        let ids = displays.map(\.displayID)
+        displays.removeAll()
+        Log.info("virtual displays destroyed: \(ids)")
+    }
+
+    /// Waits on the main queue until every virtual display is active, unmirrored, and sized, or until `timeout`.
+    public func waitUntilReady(minDelay: Double = 0.25, timeout: Double = 4.0, completion: @escaping () -> Void) {
+        let start = Date()
+        let snapshot = displays
+        guard !snapshot.isEmpty else {
+            DispatchQueue.main.async(execute: completion)
+            return
+        }
+
+        func isReady() -> Bool {
+            snapshot.allSatisfy { vd in
+                guard CGDisplayIsActive(vd.displayID) != 0,
+                      CGDisplayMirrorsDisplay(vd.displayID) == kCGNullDirectDisplay else {
+                    return false
+                }
+                let b = CGDisplayBounds(vd.displayID)
+                return Int(b.width.rounded()) == vd.spec.pointWidth
+                    && Int(b.height.rounded()) == vd.spec.pointHeight
+            }
+        }
+
+        func poll() {
+            let elapsed = Date().timeIntervalSince(start)
+            if isReady() || elapsed >= timeout {
+                if elapsed >= timeout {
+                    let desc = snapshot.map { vd in
+                        let b = CGDisplayBounds(vd.displayID)
+                        return "\(vd.displayID)(\(Int(b.width))x\(Int(b.height)) active=\(CGDisplayIsActive(vd.displayID)))"
+                    }.joined(separator: ", ")
+                    Log.warn("virtual displays not fully settled after \(String(format: "%.2f", elapsed))s: \(desc)")
+                } else {
+                    Log.info("virtual displays settled in \(String(format: "%.2f", elapsed))s")
+                }
+                completion()
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: poll)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + minDelay, execute: poll)
+    }
+}

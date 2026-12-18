@@ -1,0 +1,1007 @@
+import AppKit
+import Combine
+import CoreGraphics
+import Foundation
+import IOKit.pwr_mgt
+
+/// Metadata for an active split session.
+public struct ActiveSplitInfo: Equatable, Sendable {
+    public let physical: PhysicalDisplay
+    public let layout: SplitLayout
+    public let panes: [SplitPaneSpec]
+    public let virtualDisplayIDs: [CGDirectDisplayID]
+    public let startedAt: Date
+}
+
+/// High-level lifecycle state of VSplit.
+public enum SplitState: Equatable, Sendable {
+    case inactive
+    case activating(displayUUID: String, displayName: String, layout: SplitLayout)
+    case active(ActiveSplitInfo)
+    case standby(displayUUID: String, displayName: String, layout: SplitLayout)
+    case needsScreenRecording
+    case error(String)
+
+    public var isActive: Bool {
+        if case .active = self { return true }
+        return false
+    }
+
+    public var isActivating: Bool {
+        if case .activating = self { return true }
+        return false
+    }
+
+    public var activeInfo: ActiveSplitInfo? {
+        if case .active(let info) = self { return info }
+        return nil
+    }
+}
+
+/// Weak wrapper passed to C CoreGraphics display callbacks so SplitManager has zero retain cycles.
+private final class ReconfigCallbackBox {
+    weak var manager: SplitManager?
+    init(_ manager: SplitManager) { self.manager = manager }
+}
+
+/// Central coordinator managing physical display hot-plug, virtual display lifecycle, topology,
+/// ScreenCaptureKit capture streams, zero-copy Metal presentation, cursor guarding, lock screen /
+/// screen saver / Fast User Switching pausing, and sleep/wake recovery.
+@MainActor
+public final class SplitManager: ObservableObject {
+    @Published public private(set) var physicalDisplays: [PhysicalDisplay] = []
+    @Published public var selectedDisplayUUID: String?
+    @Published public private(set) var state: SplitState = .inactive
+    @Published public private(set) var stats: CompositorStats = .empty
+    @Published public private(set) var hasScreenRecording: Bool = Permissions.hasScreenRecording
+    @Published public private(set) var hasAccessibility: Bool = Permissions.hasAccessibility
+    @Published public var config: VSplitConfig
+
+    /// Optional factory provided by the UI layer to install a SwiftUI stats overlay on the CanvasWindow.
+    public var overlayViewFactory: ((SplitManager) -> NSView)?
+
+    /// Optional simulated physical display ID used only in CLI test/benchmark modes.
+    public var simulatedPhysicalID: CGDirectDisplayID?
+
+    private let virtualDisplays = VirtualDisplaySet()
+    private let topology = DisplayTopology()
+    private let cursorGuard = CursorGuard()
+
+    private var captures: [PaneCapture] = []
+    private var compositor: MetalCompositor?
+    private var canvasWindow: CanvasWindow?
+
+    /// Tracks the target physical monitor during both `.activating` and `.active` so switching monitors or
+    /// aborting mid-activation always restores the previous display's origin cleanly.
+    private var trackedPhysicalID: CGDirectDisplayID?
+    private var trackedPhysicalUUID: String?
+
+    private var generation: UInt64 = 0
+    private var suppressReconfigUntil: Date = .distantPast
+    private var reconfigDebounce: DispatchWorkItem?
+    private var wakeWork: DispatchWorkItem?
+    private var firstFrameWatchdog: DispatchWorkItem?
+    private var captureRetryCount = 0
+    private static let maxCaptureRetries = 3
+
+    // System pause states (lock screen, screen saver, Fast User Switching, system/display sleep).
+    private var sleeping = false
+    private var displayAsleep = false
+    private var screenLocked = false
+    private var screenSaverActive = false
+    private var sessionInactive = false
+
+    private var isSystemPaused: Bool {
+        sleeping || displayAsleep || screenLocked || screenSaverActive || sessionInactive
+    }
+
+    private var reconfigRegistered = false
+    private var callbackContext: UnsafeMutableRawPointer?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
+    private var appObservers: [NSObjectProtocol] = []
+    private var permissionTimer: Timer?
+    private var isShutDown = false
+
+    public init(config: VSplitConfig = VSplitConfig.load()) {
+        self.config = config
+        self.cursorGuard.enabled = config.cursorGuardEnabled
+        refreshDisplays()
+        registerSystemObservers()
+        updatePermissionWatcher()
+    }
+
+    deinit {
+        if reconfigRegistered, let ctx = callbackContext {
+            CGDisplayRemoveReconfigurationCallback(Self.displayReconfigCallback, ctx)
+            Unmanaged<ReconfigCallbackBox>.fromOpaque(ctx).release()
+        }
+    }
+
+    /// Releases all system observers, timers, and virtual displays cleanly on app termination.
+    public func shutdown() {
+        guard !isShutDown else { return }
+        isShutDown = true
+        reconfigDebounce?.cancel()
+        wakeWork?.cancel()
+        firstFrameWatchdog?.cancel()
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+
+        let wnc = NSWorkspace.shared.notificationCenter
+        for o in workspaceObservers { wnc.removeObserver(o) }
+        workspaceObservers.removeAll()
+
+        let dnc = DistributedNotificationCenter.default()
+        for o in distributedObservers { dnc.removeObserver(o) }
+        distributedObservers.removeAll()
+
+        let anc = NotificationCenter.default
+        for o in appObservers { anc.removeObserver(o) }
+        appObservers.removeAll()
+
+        if reconfigRegistered, let ctx = callbackContext {
+            CGDisplayRemoveReconfigurationCallback(Self.displayReconfigCallback, ctx)
+            Unmanaged<ReconfigCallbackBox>.fromOpaque(ctx).release()
+            callbackContext = nil
+            reconfigRegistered = false
+        }
+
+        deactivate(restoreOrigin: true, clearStandby: true)
+    }
+
+    // MARK: - Public Controls
+
+    public var selectedDisplay: PhysicalDisplay? {
+        if let uuid = selectedDisplayUUID,
+           let match = physicalDisplays.first(where: { $0.uuid == uuid }) {
+            return match
+        }
+        return physicalDisplays.first
+    }
+
+    /// Refreshes connected physical displays and permission state.
+    public func refreshDisplays() {
+        hasScreenRecording = Permissions.hasScreenRecording
+        hasAccessibility = Permissions.hasAccessibility
+        updatePermissionWatcher()
+        let list = DisplayEnumerator.physicalDisplays(includingSimulated: simulatedPhysicalID)
+        physicalDisplays = list
+        if selectedDisplayUUID == nil || !list.contains(where: { $0.uuid == selectedDisplayUUID }) {
+            selectedDisplayUUID = list.first?.uuid
+        }
+    }
+
+    /// Evaluates auto-split rules on app launch or display plug-in.
+    public func evaluateAutoSplit() {
+        refreshDisplays()
+        guard !state.isActive, !state.isActivating, !isSystemPaused else { return }
+
+        if case .standby(let uuid, _, let layout) = state,
+           let match = physicalDisplays.first(where: { $0.uuid == uuid }) {
+            Log.info("auto-split: standby monitor '\(match.name)' reconnected; restoring \(layout.shortTitle)")
+            activate(display: match, layout: layout, saveProfile: false)
+            return
+        }
+
+        for display in physicalDisplays {
+            if let profile = config.profiles[display.uuid] {
+                if profile.autoSplit && profile.layout.isSplit {
+                    Log.info("auto-split: matched saved profile for '\(display.name)' -> \(profile.layout.shortTitle)")
+                    activate(display: display, layout: profile.layout, saveProfile: false)
+                    return
+                }
+            } else if config.autoSplitNewUltrawides && display.isUltrawide {
+                Log.info("auto-split: detected new ultrawide '\(display.name)' (\(display.resolutionSummary)) -> \(config.defaultUltrawideLayout.shortTitle)")
+                activate(display: display, layout: config.defaultUltrawideLayout, saveProfile: true)
+                return
+            }
+        }
+    }
+
+    /// Toggles split mode on or off for the selected (or specified) physical display.
+    public func toggleSplit(for display: PhysicalDisplay? = nil) {
+        if state.isActive || state.isActivating {
+            deactivate(restoreOrigin: true, clearStandby: true)
+        } else if let target = display ?? selectedDisplay {
+            let preferred = savedLayout(for: target)
+            let layout = preferred.isSplit ? preferred : .even2
+            activate(display: target, layout: layout, saveProfile: true)
+        }
+    }
+
+    /// Applies a layout (including `.single` to disable split) to a physical display.
+    public func applyLayout(_ layout: SplitLayout, to display: PhysicalDisplay? = nil) {
+        guard let target = display ?? selectedDisplay else { return }
+        selectedDisplayUUID = target.uuid
+        if !layout.isSplit {
+            var profile = config.profiles[target.uuid] ?? DisplayProfile(displayName: target.name, autoSplit: false, layout: .single)
+            profile.displayName = target.name
+            profile.autoSplit = false
+            profile.layout = .single
+            config.profiles[target.uuid] = profile
+            config.save()
+            // Only tear down an active split if it belongs to this monitor.
+            if trackedPhysicalUUID == target.uuid || state.activeInfo?.physical.uuid == target.uuid {
+                deactivate(restoreOrigin: true, clearStandby: true)
+            }
+            return
+        }
+        activate(display: target, layout: layout, saveProfile: true)
+    }
+
+    /// Activates virtual-display splitting on `display` with `layout`.
+    /// Pass `force: true` when recovering from dead virtual displays or display mode changes.
+    public func activate(
+        display: PhysicalDisplay,
+        layout: SplitLayout,
+        saveProfile: Bool = true,
+        force: Bool = false
+    ) {
+        guard layout.isSplit else {
+            deactivate(restoreOrigin: true, clearStandby: true)
+            return
+        }
+
+        hasScreenRecording = Permissions.hasScreenRecording
+        if !hasScreenRecording {
+            Log.warn("activate: Screen Recording permission not granted")
+            Permissions.requestScreenRecording()
+            updatePermissionWatcher()
+            state = .needsScreenRecording
+            return
+        }
+
+        // Skip redundant rebuild only when geometry, refresh rate, and layout all match and `force == false`.
+        if !force, case .active(let info) = state,
+           info.physical.displayID == display.displayID,
+           info.physical.pixelWidth == display.pixelWidth,
+           info.physical.pixelHeight == display.pixelHeight,
+           info.physical.pointWidth == display.pointWidth,
+           info.physical.pointHeight == display.pointHeight,
+           info.physical.backingScale == display.backingScale,
+           abs(info.physical.refreshRate - display.refreshRate) < 1.0,
+           info.layout == layout {
+            Log.info("activate: already active on '\(display.name)' with \(layout.shortTitle)")
+            return
+        }
+
+        // If switching to a DIFFERENT physical display while one is already split, restore the previous display first.
+        if let prevID = trackedPhysicalID, let prevUUID = trackedPhysicalUUID, prevUUID != display.uuid {
+            Log.info("activate: switching target monitor from \(prevID) to \(display.displayID); restoring previous monitor first")
+            stopCaptureAndCanvas()
+            virtualDisplays.destroyAll()
+            topology.restorePhysicalOrigin(displayID: prevID)
+            trackedPhysicalID = nil
+            trackedPhysicalUUID = nil
+        }
+
+        if saveProfile {
+            config.profiles[display.uuid] = DisplayProfile(
+                displayName: display.name,
+                autoSplit: true,
+                layout: layout
+            )
+            config.save()
+        }
+
+        let specs = SplitPlanner.plan(
+            pointWidth: display.pointWidth,
+            pointHeight: display.pointHeight,
+            canvasPixelWidth: display.pixelWidth,
+            canvasPixelHeight: display.pixelHeight,
+            scale: display.backingScale,
+            refreshRate: display.refreshRate,
+            physicalSizeMM: display.sizeInMillimeters,
+            layout: layout
+        )
+        guard specs.count >= 2 else {
+            state = .error("Display \(display.name) is too narrow for \(layout.shortTitle).")
+            return
+        }
+
+        generation &+= 1
+        let gen = generation
+        captureRetryCount = 0
+        trackedPhysicalID = display.displayID
+        trackedPhysicalUUID = display.uuid
+        state = .activating(displayUUID: display.uuid, displayName: display.name, layout: layout)
+        Log.info("activating \(layout.shortTitle) on '\(display.name)' (id=\(display.displayID) \(display.resolutionSummary))")
+
+        stopCaptureAndCanvas()
+
+        // Ensure WindowServer is awake while reconfiguring displays, and release the assertion promptly.
+        var wakeID: IOPMAssertionID = 0
+        if IOPMAssertionDeclareUserActivity("VSplit: configure displays" as CFString, kIOPMUserActiveLocal, &wakeID) == kIOReturnSuccess,
+           wakeID != 0 {
+            IOPMAssertionRelease(wakeID)
+        }
+
+        suppressReconfigUntil = Date().addingTimeInterval(2.5)
+
+        let physCS = CGDisplayCopyColorSpace(display.displayID)
+        let useWideGamut = config.tenBitColor || physCS.isWideGamutRGB
+
+        guard let created = virtualDisplays.create(
+            specs: specs,
+            wideGamut: useWideGamut,
+            onTerminated: { [weak self] terminatedID in
+                Task { @MainActor [weak self] in
+                    self?.handleVirtualDisplayTerminated(terminatedID, expectedGen: gen)
+                }
+            }
+        ) else {
+            trackedPhysicalID = nil
+            trackedPhysicalUUID = nil
+            state = .error("Could not create virtual displays.")
+            return
+        }
+
+        virtualDisplays.waitUntilReady(minDelay: 0.25, timeout: 4.0) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.finishActivation(display: display, layout: layout, specs: specs, virtuals: created, gen: gen)
+            }
+        }
+    }
+
+    /// Cleanly tears down capture, canvas, virtual displays, and restores the physical display's pre-split origin.
+    public func deactivate(restoreOrigin: Bool = true, clearStandby: Bool = true) {
+        let prevPhysicalID = state.activeInfo?.physical.displayID ?? trackedPhysicalID
+        generation &+= 1
+        firstFrameWatchdog?.cancel()
+        firstFrameWatchdog = nil
+        captureRetryCount = 0
+        suppressReconfigUntil = Date().addingTimeInterval(1.5)
+
+        stopCaptureAndCanvas()
+        // Destroy virtual displays BEFORE restoring the physical monitor's origin so WindowServer doesn't collide
+        // the physical display with V0 at (0, 0).
+        virtualDisplays.destroyAll()
+        if restoreOrigin, let pid = prevPhysicalID {
+            topology.restorePhysicalOrigin(displayID: pid)
+        }
+        trackedPhysicalID = nil
+        trackedPhysicalUUID = nil
+        stats = .empty
+
+        if clearStandby {
+            state = .inactive
+        }
+        Log.info("split deactivated (restoreOrigin=\(restoreOrigin))")
+        if !isShutDown {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.refreshDisplays()
+            }
+        }
+    }
+
+    /// Moves any standard application windows off the parked physical monitor onto their matching virtual panes.
+    public func gatherWindows() {
+        guard case .active(let info) = state else { return }
+        WindowGather.migrateWindowsAsync(fromPhysical: info.physical.displayID, into: virtualDisplays.displays)
+    }
+
+    public func setAutoSplit(_ enabled: Bool, for display: PhysicalDisplay) {
+        var profile = config.profiles[display.uuid] ?? DisplayProfile(
+            displayName: display.name,
+            autoSplit: enabled,
+            layout: .even2
+        )
+        profile.displayName = display.name
+        profile.autoSplit = enabled
+        config.profiles[display.uuid] = profile
+        config.save()
+    }
+
+    public func savedLayout(for display: PhysicalDisplay) -> SplitLayout {
+        config.profiles[display.uuid]?.layout ?? config.defaultUltrawideLayout
+    }
+
+    public func isAutoSplitEnabled(for display: PhysicalDisplay) -> Bool {
+        if let profile = config.profiles[display.uuid] {
+            return profile.autoSplit
+        }
+        return config.autoSplitNewUltrawides && display.isUltrawide
+    }
+
+    /// Active parked physical display ID, if any (used by UI to avoid placing Settings behind CanvasWindow).
+    public var parkedPhysicalDisplayID: CGDirectDisplayID? {
+        state.activeInfo?.physical.displayID
+    }
+
+    // MARK: - Live Config Updates
+
+    public func updateConfig(_ mutate: (inout VSplitConfig) -> Void) {
+        let old = config
+        mutate(&config)
+        config.save()
+
+        cursorGuard.enabled = config.cursorGuardEnabled
+        if old.displaySyncEnabled != config.displaySyncEnabled {
+            compositor?.setDisplaySyncEnabled(config.displaySyncEnabled)
+        }
+        if old.showSeamDivider != config.showSeamDivider {
+            compositor?.setShowSeamDivider(config.showSeamDivider)
+        }
+        if old.showStatsOverlay != config.showStatsOverlay {
+            updateCanvasOverlayAttachment()
+        }
+        if old.tenBitColor != config.tenBitColor, case .active(let info) = state, !isSystemPaused {
+            restartPipelineForActiveSession(info)
+        }
+    }
+
+    public func toggleStatsOverlay() {
+        updateConfig { $0.showStatsOverlay.toggle() }
+    }
+
+    // MARK: - Activation Completion
+
+    private func finishActivation(
+        display: PhysicalDisplay,
+        layout: SplitLayout,
+        specs: [SplitPaneSpec],
+        virtuals: [VirtualDisplay],
+        gen: UInt64
+    ) {
+        guard gen == generation else { return }
+
+        guard CGDisplayIsOnline(display.displayID) != 0 else {
+            Log.warn("finishActivation: physical display \(display.displayID) vanished during startup")
+            virtualDisplays.destroyAll()
+            trackedPhysicalID = nil
+            trackedPhysicalUUID = nil
+            state = .standby(displayUUID: display.uuid, displayName: display.name, layout: layout)
+            return
+        }
+
+        for vd in virtuals {
+            vd.selectBestMode()
+        }
+
+        suppressReconfigUntil = Date().addingTimeInterval(1.5)
+        guard topology.applySplitArrangement(physical: display, virtuals: virtuals) else {
+            Log.error("finishActivation: topology arrangement failed; rolling back cleanly")
+            virtualDisplays.destroyAll()
+            topology.restorePhysicalOrigin(displayID: display.displayID)
+            trackedPhysicalID = nil
+            trackedPhysicalUUID = nil
+            state = .error("Could not arrange displays for \(display.name).")
+            return
+        }
+
+        let info = ActiveSplitInfo(
+            physical: display,
+            layout: layout,
+            panes: specs,
+            virtualDisplayIDs: virtuals.map(\.displayID),
+            startedAt: Date()
+        )
+
+        guard startCaptureAndCanvas(info: info, virtuals: virtuals, gen: gen) else {
+            virtualDisplays.destroyAll()
+            topology.restorePhysicalOrigin(displayID: display.displayID)
+            trackedPhysicalID = nil
+            trackedPhysicalUUID = nil
+            state = .error("Failed to initialize Metal compositor.")
+            return
+        }
+
+        state = .active(info)
+        cursorGuard.start(physicalID: display.displayID, virtualIDs: info.virtualDisplayIDs)
+
+        if config.gatherWindowsOnActivate && Permissions.hasAccessibility {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.gatherWindows()
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.generation == gen, !self.isSystemPaused else { return }
+            self.canvasWindow?.syncToPhysicalScreen()
+            self.cursorGuard.rescueIfOnPhysical(initialActivation: true)
+        }
+
+        Log.info("split active: '\(display.name)' -> \(specs.count) virtual display(s) \(info.virtualDisplayIDs)")
+    }
+
+    private func startCaptureAndCanvas(
+        info: ActiveSplitInfo,
+        virtuals: [VirtualDisplay],
+        gen: UInt64
+    ) -> Bool {
+        let display = info.physical
+        // Use one canonical color space for both SCStream output and CAMetalLayer so WindowServer
+        // performs accurate ICC color matching onto the physical display with zero color shift.
+        let physColorSpace = CGDisplayCopyColorSpace(display.displayID)
+        let canonicalName: CFString = (config.tenBitColor || physColorSpace.isWideGamutRGB)
+            ? CGColorSpace.displayP3
+            : CGColorSpace.sRGB
+        let canonicalColorSpace = CGColorSpace(name: canonicalName)
+
+        guard let comp = MetalCompositor(
+            canvasSizePx: CGSize(width: display.pixelWidth, height: display.pixelHeight),
+            paneRectsPx: info.panes.map(\.canvasRectPx),
+            refreshRate: display.refreshRate,
+            colorSpace: canonicalColorSpace,
+            displaySyncEnabled: config.displaySyncEnabled,
+            tenBit: config.tenBitColor,
+            showSeamDivider: config.showSeamDivider
+        ) else {
+            return false
+        }
+
+        comp.onStats = { [weak self] newStats in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen else { return }
+                if self.stats != newStats {
+                    self.stats = newStats
+                }
+            }
+        }
+        comp.onFirstFrame = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.firstFrameWatchdog?.cancel()
+                self.firstFrameWatchdog = nil
+                self.captureRetryCount = 0
+            }
+        }
+        comp.clearToBlack()
+        self.compositor = comp
+
+        let window = CanvasWindow(physicalDisplayID: display.displayID, compositor: comp)
+        window.onStrayMouseEvent = { [weak self] in
+            self?.cursorGuard.handleCanvasMouseEvent()
+        }
+        self.canvasWindow = window
+        updateCanvasOverlayAttachment()
+        window.syncToPhysicalScreen()
+
+        // First-frame watchdog: prevents ever trapping a clamshell user behind a blank CanvasWindow if SCK fails.
+        firstFrameWatchdog?.cancel()
+        let watchdog = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen, !self.isSystemPaused,
+                      case .active(let active) = self.state else { return }
+                Log.error("watchdog: no frames received within 7s on '\(active.physical.name)'; deactivating to prevent blackout")
+                self.deactivate(restoreOrigin: true, clearStandby: true)
+                self.state = .error("Screen capture produced no frames. Check Screen Recording permission in System Settings and restart VSplit.")
+            }
+        }
+        firstFrameWatchdog = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: watchdog)
+
+        var streams: [PaneCapture] = []
+        for vd in virtuals {
+            let cap = PaneCapture(
+                paneIndex: vd.spec.index,
+                displayID: vd.displayID,
+                pixelWidth: vd.spec.pixelWidth,
+                pixelHeight: vd.spec.pixelHeight,
+                refreshRate: vd.spec.refreshRate,
+                tenBit: config.tenBitColor,
+                colorSpaceName: canonicalName
+            )
+            cap.onFrame = { [weak comp] index, pb, capturedSec in
+                comp?.submitFrame(paneIndex: index, pixelBuffer: pb, capturedSec: capturedSec)
+            }
+            cap.onPermissionDenied = { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == gen else { return }
+                    Log.warn("Screen Recording denied during capture; deactivating")
+                    self.deactivate(restoreOrigin: true, clearStandby: true)
+                    self.hasScreenRecording = false
+                    self.updatePermissionWatcher()
+                    self.state = .needsScreenRecording
+                }
+            }
+            cap.onStopped = { [weak self] paneIndex, err in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == gen, !self.isSystemPaused else { return }
+                    Log.warn("pane[\(paneIndex)] capture stopped (\(err?.localizedDescription ?? "timeout")); scheduling recovery")
+                    self.scheduleCaptureRecovery(expectedGen: gen)
+                }
+            }
+            cap.start()
+            streams.append(cap)
+        }
+        self.captures = streams
+        return true
+    }
+
+    private func updateCanvasOverlayAttachment() {
+        guard let window = canvasWindow else { return }
+        if config.showStatsOverlay, let overlay = overlayViewFactory?(self) {
+            window.setOverlayView(overlay)
+        } else {
+            // Detach completely when unused so Direct-to-Display scanout stays optimal.
+            window.setOverlayView(nil)
+        }
+    }
+
+    private func stopCaptureAndCanvas() {
+        firstFrameWatchdog?.cancel()
+        firstFrameWatchdog = nil
+        cursorGuard.stop()
+        for cap in captures { cap.stop() }
+        captures.removeAll()
+        compositor?.stop()
+        compositor = nil
+        canvasWindow?.orderOut(nil)
+        canvasWindow?.close()
+        canvasWindow = nil
+    }
+
+    private func restartPipelineForActiveSession(_ info: ActiveSplitInfo) {
+        let gen = generation
+        stopCaptureAndCanvas()
+        guard !virtualDisplays.displays.isEmpty else { return }
+        if startCaptureAndCanvas(info: info, virtuals: virtualDisplays.displays, gen: gen) {
+            cursorGuard.start(physicalID: info.physical.displayID, virtualIDs: info.virtualDisplayIDs)
+        }
+    }
+
+    private func scheduleCaptureRecovery(expectedGen: UInt64) {
+        guard !isSystemPaused else { return }
+        captureRetryCount += 1
+        if captureRetryCount > Self.maxCaptureRetries {
+            Log.error("capture recovery exceeded \(Self.maxCaptureRetries) retries; deactivating cleanly")
+            deactivate(restoreOrigin: true, clearStandby: true)
+            state = .error("Screen capture stopped repeatedly. Re-enable split or check Screen Recording permission.")
+            return
+        }
+        let delay = Double(captureRetryCount)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.generation == expectedGen, !self.isSystemPaused,
+                  case .active(let info) = self.state else { return }
+            guard CGDisplayIsOnline(info.physical.displayID) != 0 else {
+                self.handleTargetPhysicalUnplugged(info: info)
+                return
+            }
+            Log.info("recovering capture pipeline for '\(info.physical.name)' (attempt \(self.captureRetryCount)/\(Self.maxCaptureRetries))")
+            self.restartPipelineForActiveSession(info)
+        }
+    }
+
+    private func handleVirtualDisplayTerminated(_ terminatedID: CGDirectDisplayID, expectedGen: UInt64) {
+        guard generation == expectedGen, !isSystemPaused, case .active(let info) = state else { return }
+        if CGDisplayIsOnline(info.physical.displayID) == 0 {
+            handleTargetPhysicalUnplugged(info: info)
+        } else {
+            Log.warn("virtual display \(terminatedID) terminated unexpectedly while physical monitor online; reactivating")
+            activate(display: info.physical, layout: info.layout, saveProfile: false, force: true)
+        }
+    }
+
+    private func handleTargetPhysicalUnplugged(info: ActiveSplitInfo) {
+        Log.info("target physical monitor '\(info.physical.name)' unplugged; tearing down virtual displays immediately")
+        deactivate(restoreOrigin: false, clearStandby: false)
+        state = .standby(
+            displayUUID: info.physical.uuid,
+            displayName: info.physical.name,
+            layout: info.layout
+        )
+    }
+
+    // MARK: - Display Hot-Plug, Lock Screen, Screen Saver, FUS & Sleep/Wake Observers
+
+    private func registerSystemObservers() {
+        let box = ReconfigCallbackBox(self)
+        let ctx = Unmanaged.passRetained(box).toOpaque()
+        callbackContext = ctx
+        let err = CGDisplayRegisterReconfigurationCallback(Self.displayReconfigCallback, ctx)
+        if err == .success {
+            reconfigRegistered = true
+        } else {
+            Log.warn("failed to register CGDisplayReconfigurationCallback (\(err.rawValue))")
+            Unmanaged<ReconfigCallbackBox>.fromOpaque(ctx).release()
+            callbackContext = nil
+        }
+
+        let wnc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handlePauseEvent(.systemSleep) }
+            }
+        )
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handleResumeEvent(.systemWake) }
+            }
+        )
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handlePauseEvent(.displaySleep) }
+            }
+        )
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handleResumeEvent(.displayWake) }
+            }
+        )
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handlePauseEvent(.sessionResign) }
+            }
+        )
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handleResumeEvent(.sessionActive) }
+            }
+        )
+
+        let dnc = DistributedNotificationCenter.default()
+        distributedObservers.append(
+            dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handlePauseEvent(.screenLock) }
+            }
+        )
+        distributedObservers.append(
+            dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handleResumeEvent(.screenUnlock) }
+            }
+        )
+        distributedObservers.append(
+            dnc.addObserver(forName: NSNotification.Name("com.apple.screensaver.didstart"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handlePauseEvent(.screenSaverStart) }
+            }
+        )
+        distributedObservers.append(
+            dnc.addObserver(forName: NSNotification.Name("com.apple.screensaver.didstop"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handleResumeEvent(.screenSaverStop) }
+            }
+        )
+
+        appObservers.append(
+            NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, case .active = self.state, !self.isSystemPaused else { return }
+                    self.canvasWindow?.syncToPhysicalScreen()
+                    self.cursorGuard.refreshBounds()
+                }
+            }
+        )
+    }
+
+    private nonisolated static let displayReconfigCallback: CGDisplayReconfigurationCallBack = { displayID, flags, userInfo in
+        guard let userInfo else { return }
+        guard !flags.contains(.beginConfigurationFlag) else { return }
+        let box = Unmanaged<ReconfigCallbackBox>.fromOpaque(userInfo).takeUnretainedValue()
+        Task { @MainActor in
+            box.manager?.handleDisplayReconfiguration(displayID: displayID, flags: flags)
+        }
+    }
+
+    private func handleDisplayReconfiguration(displayID: CGDirectDisplayID, flags: CGDisplayChangeSummaryFlags) {
+        if case .active(let info) = state,
+           displayID == info.physical.displayID,
+           (flags.contains(.removeFlag) || CGDisplayIsOnline(info.physical.displayID) == 0) {
+            handleTargetPhysicalUnplugged(info: info)
+            return
+        }
+
+        if Date() < suppressReconfigUntil {
+            if case .active = state, !isSystemPaused {
+                canvasWindow?.syncToPhysicalScreen()
+                cursorGuard.refreshBounds()
+            }
+            return
+        }
+
+        let relevant: CGDisplayChangeSummaryFlags = [
+            .addFlag, .removeFlag, .enabledFlag, .disabledFlag, .setModeFlag, .movedFlag
+        ]
+        guard !flags.isDisjoint(with: relevant) else { return }
+
+        reconfigDebounce?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.processSettledDisplayChange()
+            }
+        }
+        reconfigDebounce = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
+    }
+
+    private func processSettledDisplayChange() {
+        refreshDisplays()
+        guard !isSystemPaused else { return }
+
+        if case .active(let info) = state {
+            guard let updated = physicalDisplays.first(where: { $0.displayID == info.physical.displayID }) else {
+                handleTargetPhysicalUnplugged(info: info)
+                return
+            }
+            if updated.pixelWidth != info.physical.pixelWidth
+                || updated.pixelHeight != info.physical.pixelHeight
+                || updated.pointWidth != info.physical.pointWidth
+                || updated.pointHeight != info.physical.pointHeight
+                || updated.backingScale != info.physical.backingScale
+                || abs(updated.refreshRate - info.physical.refreshRate) >= 1.5 {
+                Log.info("physical monitor '\(updated.name)' mode changed (\(updated.resolutionSummary)); rebuilding split")
+                activate(display: updated, layout: info.layout, saveProfile: false, force: true)
+            } else {
+                canvasWindow?.syncToPhysicalScreen()
+                cursorGuard.refreshBounds()
+            }
+            return
+        }
+
+        evaluateAutoSplit()
+    }
+
+    // MARK: - Pause / Resume (Sleep, Display Sleep, Lock Screen, Screen Saver, Fast User Switching)
+
+    private enum PauseReason: String {
+        case systemSleep = "system sleep"
+        case displaySleep = "display sleep"
+        case screenLock = "screen lock"
+        case screenSaverStart = "screen saver"
+        case sessionResign = "Fast User Switching"
+    }
+
+    private enum ResumeReason: String {
+        case systemWake = "system wake"
+        case displayWake = "display wake"
+        case screenUnlock = "screen unlock"
+        case screenSaverStop = "screen saver end"
+        case sessionActive = "session active"
+    }
+
+    private func handlePauseEvent(_ reason: PauseReason) {
+        switch reason {
+        case .systemSleep: sleeping = true
+        case .displaySleep: displayAsleep = true
+        case .screenLock: screenLocked = true
+        case .screenSaverStart: screenSaverActive = true
+        case .sessionResign: sessionInactive = true
+        }
+        wakeWork?.cancel()
+        firstFrameWatchdog?.cancel()
+
+        guard case .active(let info) = state else { return }
+        Log.info("pausing split for \(reason.rawValue)")
+
+        // Stop capture streams, stop CursorGuard, and hide CanvasWindow so macOS Lock Screen, Touch ID,
+        // Fast User Switching, and Screen Saver operate natively on the physical display with 0% GPU overhead.
+        cursorGuard.stop()
+        for cap in captures { cap.stop() }
+        captures.removeAll()
+        canvasWindow?.orderOut(nil)
+
+        // During Lock Screen or Fast User Switching, temporarily promote the physical monitor to (0,0) if a
+        // virtual display was primary so loginwindow displays the password prompt on the physical monitor.
+        if reason == .screenLock || reason == .sessionResign {
+            suppressReconfigUntil = Date().addingTimeInterval(2.0)
+            topology.promotePhysicalForLockIfNeeded(
+                physicalID: info.physical.displayID,
+                virtuals: virtualDisplays.displays
+            )
+        }
+    }
+
+    private func handleResumeEvent(_ reason: ResumeReason) {
+        switch reason {
+        case .systemWake:
+            sleeping = false
+            displayAsleep = false
+        case .displayWake:
+            displayAsleep = false
+        case .screenUnlock:
+            screenLocked = false
+            screenSaverActive = false
+            displayAsleep = false
+        case .screenSaverStop:
+            screenSaverActive = false
+        case .sessionActive:
+            sessionInactive = false
+        }
+
+        guard !isSystemPaused else {
+            Log.info("resume event (\(reason.rawValue)) received, still paused (sleep=\(sleeping) dispSleep=\(displayAsleep) lock=\(screenLocked) saver=\(screenSaverActive) fus=\(sessionInactive))")
+            return
+        }
+
+        wakeWork?.cancel()
+        let delay: Double = (reason == .systemWake || reason == .displayWake) ? 1.2 : 0.5
+        scheduleResumeCheck(reason: reason.rawValue, delay: delay, retryIfMissing: (reason == .systemWake || reason == .displayWake))
+    }
+
+    private func scheduleResumeCheck(reason: String, delay: Double, retryIfMissing: Bool) {
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.recoverAfterResume(reason: reason, retryIfMissing: retryIfMissing)
+            }
+        }
+        wakeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func recoverAfterResume(reason: String, retryIfMissing: Bool) {
+        guard !isSystemPaused else { return }
+        refreshDisplays()
+        Log.info("resuming after \(reason); online physical displays=\(physicalDisplays.count)")
+
+        if case .active(let info) = state {
+            guard let updated = physicalDisplays.first(where: { $0.uuid == info.physical.uuid }) else {
+                // Thunderbolt/DisplayPort monitors can take 2-3 seconds to re-train after wake.
+                if retryIfMissing {
+                    Log.info("physical monitor '\(info.physical.name)' not yet online after \(reason); retrying in 2.0s")
+                    scheduleResumeCheck(reason: "\(reason) (retry)", delay: 2.0, retryIfMissing: false)
+                    return
+                }
+                Log.info("physical monitor '\(info.physical.name)' was unplugged while paused")
+                handleTargetPhysicalUnplugged(info: info)
+                return
+            }
+
+            let allVirtualsAlive = info.virtualDisplayIDs.allSatisfy { CGDisplayIsActive($0) != 0 }
+            let geometryChanged = updated.displayID != info.physical.displayID
+                || updated.pixelWidth != info.physical.pixelWidth
+                || updated.pixelHeight != info.physical.pixelHeight
+                || updated.pointWidth != info.physical.pointWidth
+                || updated.pointHeight != info.physical.pointHeight
+                || updated.backingScale != info.physical.backingScale
+                || abs(updated.refreshRate - info.physical.refreshRate) >= 1.5
+
+            if !allVirtualsAlive || geometryChanged {
+                Log.info("display state changed across \(reason); reactivating \(info.layout.shortTitle)")
+                activate(display: updated, layout: info.layout, saveProfile: false, force: true)
+            } else {
+                if topology.wasPromotedForLock {
+                    suppressReconfigUntil = Date().addingTimeInterval(1.5)
+                    topology.applySplitArrangement(physical: updated, virtuals: virtualDisplays.displays)
+                }
+                for vd in virtualDisplays.displays { vd.selectBestMode() }
+                captureRetryCount = 0
+                restartPipelineForActiveSession(info)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self, !self.isSystemPaused, case .active = self.state else { return }
+                    self.canvasWindow?.syncToPhysicalScreen()
+                    self.cursorGuard.rescueIfOnPhysical(initialActivation: true)
+                }
+            }
+            return
+        }
+
+        evaluateAutoSplit()
+    }
+
+    // MARK: - Permission Watcher (runs only while a permission is missing)
+
+    private func updatePermissionWatcher() {
+        let needsPoll = !hasScreenRecording || !hasAccessibility
+        if needsPoll && permissionTimer == nil {
+            permissionTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let sr = Permissions.hasScreenRecording
+                    let ax = Permissions.hasAccessibility
+                    if sr != self.hasScreenRecording {
+                        self.hasScreenRecording = sr
+                        if sr, case .needsScreenRecording = self.state {
+                            self.state = .inactive
+                            self.evaluateAutoSplit()
+                        }
+                    }
+                    if ax != self.hasAccessibility {
+                        self.hasAccessibility = ax
+                    }
+                    if self.hasScreenRecording && self.hasAccessibility {
+                        self.permissionTimer?.invalidate()
+                        self.permissionTimer = nil
+                    }
+                }
+            }
+        } else if !needsPoll, let timer = permissionTimer {
+            timer.invalidate()
+            permissionTimer = nil
+        }
+    }
+}
