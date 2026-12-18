@@ -346,6 +346,10 @@ public final class SplitManager: ObservableObject {
 
         stopCaptureAndCanvas()
 
+        // Snapshot the physical monitor's full mode BEFORE creating virtual displays so we can detect and
+        // repair any macOS auto-mirroring or mode downgrade (e.g. when creating 3 virtual displays).
+        topology.capturePhysicalModeIfNeeded(for: display)
+
         // Ensure WindowServer is awake while reconfiguring displays, and release the assertion promptly.
         var wakeID: IOPMAssertionID = 0
         if IOPMAssertionDeclareUserActivity("VSplit: configure displays" as CFString, kIOPMUserActiveLocal, &wakeID) == kIOReturnSuccess,
@@ -556,10 +560,15 @@ public final class SplitManager: ObservableObject {
         guard !isSystemPaused, case .active(let info) = state else { return }
         let vds = virtualDisplays.displays
         guard vds.count >= 2 else { return }
-        guard !topology.areVirtualsOrderedLeftToRight(virtuals: vds, physicalID: info.physical.displayID) else {
+        let expectedSize = CGSize(width: info.physical.pointWidth, height: info.physical.pointHeight)
+        guard !topology.areVirtualsOrderedLeftToRight(
+            virtuals: vds,
+            physicalID: info.physical.displayID,
+            expectedPhysicalSize: expectedSize
+        ) else {
             return
         }
-        Log.warn("topology: virtual displays out of left-to-right order (\(reason)); repairing arrangement")
+        Log.warn("topology: virtual displays out of order or physical mode shifted (\(reason)); repairing arrangement")
         suppressReconfigUntil = Date().addingTimeInterval(1.5)
         topology.applySplitArrangement(physical: info.physical, virtuals: vds)
         canvasWindow?.syncToPhysicalScreen()
@@ -573,20 +582,21 @@ public final class SplitManager: ObservableObject {
         gen: UInt64
     ) -> Bool {
         let display = info.physical
-        // Use one canonical color space for both SCStream output and CAMetalLayer so WindowServer
-        // performs accurate ICC color matching onto the physical display with zero color shift.
+        // Match the physical monitor's actual CGColorSpace on CAMetalLayer (so WindowServer skips an extra
+        // color-matching shader pass and can scan out directly to the display) while capturing SCStream in
+        // Display P3 / sRGB.
         let physColorSpace = CGDisplayCopyColorSpace(display.displayID)
         let canonicalName: CFString = (config.tenBitColor || physColorSpace.isWideGamutRGB)
             ? CGColorSpace.displayP3
             : CGColorSpace.sRGB
-        let canonicalColorSpace = CGColorSpace(name: canonicalName)
+        let layerColorSpace: CGColorSpace? = physColorSpace.name != nil ? physColorSpace : CGColorSpace(name: canonicalName)
 
         guard let comp = MetalCompositor(
             physicalDisplayID: display.displayID,
             canvasSizePx: CGSize(width: display.pixelWidth, height: display.pixelHeight),
             paneRectsPx: info.panes.map(\.canvasRectPx),
             refreshRate: display.refreshRate,
-            colorSpace: canonicalColorSpace,
+            colorSpace: layerColorSpace,
             displaySyncEnabled: config.displaySyncEnabled,
             tenBit: config.tenBitColor,
             showSeamDivider: config.showSeamDivider

@@ -46,10 +46,10 @@ public struct CompositorStats: Equatable, Sendable {
 /// Zero-copy Metal compositor that draws all virtual display IOSurfaces side-by-side into a single CAMetalLayer
 /// covering the physical monitor in one GPU render pass.
 ///
-/// Pacing: A `CVDisplayLink` locked to the physical monitor's exact refresh clock (60/120/144/240 Hz) triggers
-/// at most ONE composite per physical refresh whenever one or more virtual panes delivered a new frame. This
-/// prevents 2-3 asynchronous ScreenCaptureKit streams from overflowing the 3-drawable pool and eliminates
-/// beat-frequency judder while keeping idle GPU usage at 0%.
+/// Pacing: Uses a zero-wait minimum-interval pacer (`minInterval = 0.72 / refreshRate`) instead of a phase-locked
+/// DisplayLink wait. The first frame after idle (or any frame arriving at normal refresh cadence) renders immediately
+/// in ~3.5-5 ms with zero phase delay, while bursts from 2-3 asynchronous ScreenCaptureKit streams within the same
+/// refresh window coalesce into a single GPU pass without overflowing the 3-drawable pool or halving FPS.
 public final class MetalCompositor {
     public let layer = CAMetalLayer()
 
@@ -65,6 +65,7 @@ public final class MetalCompositor {
     private let canvasSizePx: CGSize
     private let paneRectsPx: [CGRect]
     private let refreshRate: Double
+    private let minPresentIntervalSec: Double
     private let tenBit: Bool
     private let metalPixelFormat: MTLPixelFormat
 
@@ -75,13 +76,11 @@ public final class MetalCompositor {
     private var oldestPendingCaptureSec: Double = 0
     private var submittedSeq: UInt64 = 0
     private var renderedSeq: UInt64 = 0
+    private var lastRenderStartSec: Double = 0
     private var renderScheduled = false
     private var stopped = false
     private var showSeamDivider: Bool
     private var firstFrameNotified = false
-
-    private var displayLink: CVDisplayLink?
-    private var displayLinkActive = false
 
     // Telemetry counters (protected by `lock`).
     private var paneFrameCounts: [Int]
@@ -116,7 +115,9 @@ public final class MetalCompositor {
         self.commandQueue = cmdQ
         self.canvasSizePx = canvasSizePx
         self.paneRectsPx = paneRectsPx
-        self.refreshRate = refreshRate
+        self.refreshRate = max(30.0, refreshRate)
+        // Allow immediate presentation at full display refresh while coalescing sub-frame multi-pane bursts.
+        self.minPresentIntervalSec = 0.72 / self.refreshRate
         self.tenBit = tenBit
         self.showSeamDivider = showSeamDivider
         self.metalPixelFormat = tenBit ? .bgr10a2Unorm : .bgra8Unorm
@@ -163,8 +164,7 @@ public final class MetalCompositor {
         layer.presentsWithTransaction = false
         layer.contentsGravity = .resize
 
-        startDisplayLink()
-        Log.info("metal: initialized \(Int(canvasSizePx.width))x\(Int(canvasSizePx.height))px panes=\(paneRectsPx.count) fmt=\(tenBit ? "bgr10a2" : "bgra8") vsync=\(displaySyncEnabled) displayLink=\(displayLinkActive)")
+        Log.info("metal: initialized \(Int(canvasSizePx.width))x\(Int(canvasSizePx.height))px panes=\(paneRectsPx.count) fmt=\(tenBit ? "bgr10a2" : "bgra8") vsync=\(displaySyncEnabled) minInterval=\(String(format: "%.2f", minPresentIntervalSec * 1000))ms")
         startStatsTimer()
     }
 
@@ -173,7 +173,6 @@ public final class MetalCompositor {
     }
 
     public func stop() {
-        stopDisplayLink()
         statsTimer?.cancel()
         statsTimer = nil
 
@@ -206,18 +205,17 @@ public final class MetalCompositor {
         guard !stopped else { lock.unlock(); return }
         showSeamDivider = show
         submittedSeq &+= 1
-        let shouldTriggerNow = !displayLinkActive && !renderScheduled
-        if shouldTriggerNow { renderScheduled = true }
+        let delay = scheduleDelayLocked(now: CACurrentMediaTime())
         lock.unlock()
 
-        if shouldTriggerNow {
-            renderQueue.async { [weak self] in self?.renderFrame() }
+        if let delay {
+            scheduleRender(after: delay)
         }
     }
 
     /// Supplies a freshly captured IOSurface pixel buffer for `paneIndex`.
-    /// When `CVDisplayLink` is active, this simply records the latest buffer in O(1) without stalling capture;
-    /// the next physical VSync tick composites all updated panes together in a single GPU pass.
+    /// Renders immediately when pacing budget allows (~3.5-5 ms to glass), or coalesces sub-frame bursts from
+    /// multiple panes into a single GPU pass so the 3-drawable pool never thrashes.
     public func submitFrame(paneIndex: Int, pixelBuffer: CVPixelBuffer, capturedSec: Double) {
         lock.lock()
         if stopped || paneIndex >= latestBuffers.count {
@@ -230,8 +228,7 @@ public final class MetalCompositor {
             oldestPendingCaptureSec = capturedSec
         }
         submittedSeq &+= 1
-        let shouldTriggerNow = !displayLinkActive && !renderScheduled
-        if shouldTriggerNow { renderScheduled = true }
+        let delay = scheduleDelayLocked(now: capturedSec)
         var firstCallback: (() -> Void)?
         if !firstFrameNotified {
             firstFrameNotified = true
@@ -242,8 +239,28 @@ public final class MetalCompositor {
         if let firstCallback {
             DispatchQueue.main.async { firstCallback() }
         }
-        if shouldTriggerNow {
+        if let delay {
+            scheduleRender(after: delay)
+        }
+    }
+
+    /// Must be called with `lock` held. Returns nil if a render is already scheduled, `0` for immediate dispatch,
+    /// or a positive delay (in seconds) to coalesce a rapid multi-pane burst.
+    private func scheduleDelayLocked(now: Double) -> Double? {
+        guard !renderScheduled else { return nil }
+        renderScheduled = true
+        let elapsed = now - lastRenderStartSec
+        if elapsed >= minPresentIntervalSec {
+            return 0
+        }
+        return minPresentIntervalSec - elapsed
+    }
+
+    private func scheduleRender(after delay: Double) {
+        if delay <= 0.0005 {
             renderQueue.async { [weak self] in self?.renderFrame() }
+        } else {
+            renderQueue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.renderFrame() }
         }
     }
 
@@ -270,48 +287,6 @@ public final class MetalCompositor {
         }
     }
 
-    // MARK: - CVDisplayLink Pacing
-
-    private func startDisplayLink() {
-        guard physicalDisplayID != 0 else { return }
-        var link: CVDisplayLink?
-        guard CVDisplayLinkCreateWithCGDisplay(physicalDisplayID, &link) == kCVReturnSuccess,
-              let link else {
-            return
-        }
-        let userInfo = Unmanaged.passUnretained(self).toOpaque()
-        let err = CVDisplayLinkSetOutputCallback(link, { _, _, _, _, _, ctx -> CVReturn in
-            guard let ctx else { return kCVReturnSuccess }
-            let me = Unmanaged<MetalCompositor>.fromOpaque(ctx).takeUnretainedValue()
-            me.displayLinkTick()
-            return kCVReturnSuccess
-        }, userInfo)
-        guard err == kCVReturnSuccess, CVDisplayLinkStart(link) == kCVReturnSuccess else {
-            return
-        }
-        self.displayLink = link
-        self.displayLinkActive = true
-    }
-
-    private func stopDisplayLink() {
-        displayLinkActive = false
-        if let link = displayLink {
-            CVDisplayLinkStop(link)
-            displayLink = nil
-        }
-    }
-
-    private func displayLinkTick() {
-        lock.lock()
-        if stopped || renderScheduled || submittedSeq == renderedSeq {
-            lock.unlock()
-            return
-        }
-        renderScheduled = true
-        lock.unlock()
-        renderQueue.async { [weak self] in self?.renderFrame() }
-    }
-
     // MARK: - Render Pass
 
     private func renderFrame() {
@@ -321,19 +296,18 @@ public final class MetalCompositor {
             lock.unlock()
             return
         }
+        lastRenderStartSec = CACurrentMediaTime()
         lock.unlock()
 
         // Acquire the next drawable BEFORE snapshotting latestBuffers so we always composite the freshest frames.
         guard let drawable = layer.nextDrawable() else {
             lock.lock()
             let hasPending = !stopped && submittedSeq != renderedSeq
-            let retryNow = !displayLinkActive && hasPending
             droppedCount += 1
-            renderScheduled = retryNow
+            renderScheduled = hasPending
             lock.unlock()
-            // When DisplayLink is active, the very next physical VSync tick will automatically pick up pending frames.
-            if retryNow {
-                renderQueue.asyncAfter(deadline: .now() + 0.008) { [weak self] in
+            if hasPending {
+                renderQueue.asyncAfter(deadline: .now() + 0.006) { [weak self] in
                     self?.renderFrame()
                 }
             }
@@ -361,7 +335,7 @@ public final class MetalCompositor {
 
         // Periodic housekeeping on renderQueue prevents CoreVideo texture cache growth over long sessions.
         framesSinceFlush += 1
-        if framesSinceFlush >= 60 {
+        if framesSinceFlush >= 120 {
             framesSinceFlush = 0
             CVMetalTextureCacheFlush(cache, 0)
         }
@@ -456,6 +430,16 @@ public final class MetalCompositor {
             _ = retainedTextures
         }
         cmd.commit()
+
+        // If another pane delivered a newer frame while we were encoding this pass, schedule the next pass cleanly.
+        lock.lock()
+        let nextDelay: Double? = (!stopped && submittedSeq != renderedSeq)
+            ? scheduleDelayLocked(now: CACurrentMediaTime())
+            : nil
+        lock.unlock()
+        if let nextDelay {
+            scheduleRender(after: nextDelay)
+        }
     }
 
     private func startStatsTimer() {

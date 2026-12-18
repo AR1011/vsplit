@@ -50,6 +50,12 @@ public final class CanvasWindow: NSPanel {
     public override var canBecomeKey: Bool { false }
     public override var canBecomeMain: Bool { false }
 
+    /// Prevent AppKit from clamping our borderless canvas window to a narrower screen (e.g. a 1/3-width virtual
+    /// display) while NSScreen.screens is still updating after display reconfiguration.
+    public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
     /// Installs or detaches the optional overlay view (e.g. live stats HUD).
     /// Detached completely when unused so WindowServer can promote the CAMetalLayer to Direct-to-Display scanout.
     public func setOverlayView(_ view: NSView?) {
@@ -65,16 +71,18 @@ public final class CanvasWindow: NSPanel {
     /// Re-anchors the canvas window using live CoreGraphics display bounds (never stale NSScreen.screens).
     public func syncToPhysicalScreen() {
         let targetFrame = Self.liveCocoaFrame(for: physicalDisplayID)
+        let mode = CGDisplayCopyDisplayMode(physicalDisplayID)
         let scale: CGFloat
-        if let mode = CGDisplayCopyDisplayMode(physicalDisplayID), mode.width > 0 {
+        if let mode, mode.width > 0 {
             scale = max(1, CGFloat(mode.pixelWidth) / CGFloat(mode.width))
         } else {
             scale = backingScaleFactor
         }
-        canvasView.updateScale(scale)
         if frame != targetFrame && targetFrame.width > 0 && targetFrame.height > 0 {
             setFrame(targetFrame, display: true)
+            Log.info("canvas: synced window frame to (\(Int(targetFrame.minX)),\(Int(targetFrame.minY))) \(Int(targetFrame.width))x\(Int(targetFrame.height))pt scale=\(scale) mode=\(mode?.pixelWidth ?? 0)x\(mode?.pixelHeight ?? 0)px")
         }
+        canvasView.updateScale(scale)
         orderFrontRegardless()
     }
 

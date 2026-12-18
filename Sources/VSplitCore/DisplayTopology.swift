@@ -81,10 +81,19 @@ public enum TopologyPlanner {
 public final class DisplayTopology {
     private var savedPhysicalOrigin: CGPoint?
     private var savedPhysicalUUID: String?
+    private var savedPhysicalMode: CGDisplayMode?
     private var savedOtherOrigins: [CGDirectDisplayID: CGPoint] = [:]
     private var promotedForLock = false
 
     public init() {}
+
+    /// Captures the physical display's current mode before virtual displays are created, so we can immediately
+    /// restore it if macOS auto-mirrors or downgrades the physical display's mode when adding virtual displays.
+    public func capturePhysicalModeIfNeeded(for physical: PhysicalDisplay) {
+        if savedPhysicalUUID != physical.uuid || savedPhysicalMode == nil {
+            savedPhysicalMode = CGDisplayCopyDisplayMode(physical.displayID)
+        }
+    }
 
     /// Arranges the virtual displays to replace `physical` in global display space, and parks `physical`
     /// at a corner-touching coordinate. Records the pre-split layout once per physical monitor UUID so layout
@@ -106,6 +115,7 @@ public final class DisplayTopology {
         if isNewMonitor {
             savedPhysicalOrigin = physical.bounds.origin
             savedPhysicalUUID = physical.uuid
+            savedPhysicalMode = savedPhysicalMode ?? CGDisplayCopyDisplayMode(physical.displayID)
             savedOtherOrigins.removeAll()
         }
 
@@ -146,10 +156,24 @@ public final class DisplayTopology {
             return false
         }
 
+        // Explicitly un-mirror BOTH the physical display and all virtual displays (macOS can auto-mirror
+        // a newly attached virtual display onto the physical monitor, shrinking it to 1/3 width).
+        if CGDisplayMirrorsDisplay(physical.displayID) != kCGNullDirectDisplay {
+            CGConfigureDisplayMirrorOfDisplay(cfg, physical.displayID, kCGNullDirectDisplay)
+        }
         for vd in virtuals {
             if CGDisplayMirrorsDisplay(vd.displayID) != kCGNullDirectDisplay {
                 CGConfigureDisplayMirrorOfDisplay(cfg, vd.displayID, kCGNullDirectDisplay)
             }
+        }
+
+        // If macOS downgraded the physical monitor's resolution (e.g. to match a 1/3-width virtual display),
+        // restore its saved full ultrawide display mode in the same atomic transaction.
+        if let savedMode = savedPhysicalMode,
+           let curMode = CGDisplayCopyDisplayMode(physical.displayID),
+           (curMode.width != savedMode.width || curMode.height != savedMode.height || curMode.pixelWidth != savedMode.pixelWidth) {
+            Log.warn("topology: physical display \(physical.displayID) mode shifted to \(curMode.width)x\(curMode.height) (\(curMode.pixelWidth)px); restoring \(savedMode.width)x\(savedMode.height) (\(savedMode.pixelWidth)px)")
+            CGConfigureDisplayWithDisplayMode(cfg, physical.displayID, savedMode, nil)
         }
 
         for (vd, origin) in zip(virtuals, arrangement.virtualOrigins) {
@@ -181,19 +205,28 @@ public final class DisplayTopology {
     }
 
     /// Returns true if all virtual displays are arranged strictly left-to-right in pane order (`V0 | V1 [| V2]`),
-    /// aligned horizontally, and non-overlapping with the parked physical display.
-    public func areVirtualsOrderedLeftToRight(virtuals: [VirtualDisplay], physicalID: CGDirectDisplayID) -> Bool {
+    /// aligned horizontally, non-overlapping with the parked physical display, and the physical display is still
+    /// un-mirrored at its full pre-split width/height.
+    public func areVirtualsOrderedLeftToRight(
+        virtuals: [VirtualDisplay],
+        physicalID: CGDirectDisplayID,
+        expectedPhysicalSize: CGSize? = nil
+    ) -> Bool {
         guard virtuals.count >= 2 else { return true }
+        if CGDisplayMirrorsDisplay(physicalID) != kCGNullDirectDisplay { return false }
         let vBounds = virtuals.map { CGDisplayBounds($0.displayID) }
         let pBounds = CGDisplayBounds(physicalID)
+        if let expected = expectedPhysicalSize {
+            if abs(pBounds.width - expected.width) > 4.0 || abs(pBounds.height - expected.height) > 4.0 {
+                return false
+            }
+        }
         for i in 1..<vBounds.count {
             let prev = vBounds[i - 1]
             let curr = vBounds[i]
-            // Must sit strictly to the right, contiguous at the split seam, and aligned vertically.
             if abs(curr.minX - prev.maxX) > 4.0 { return false }
             if abs(curr.minY - prev.minY) > 4.0 { return false }
         }
-        // Physical display must not overlap any virtual display.
         if vBounds.contains(where: { $0.intersects(pBounds) }) { return false }
         return true
     }
@@ -233,18 +266,29 @@ public final class DisplayTopology {
         defer {
             savedPhysicalOrigin = nil
             savedPhysicalUUID = nil
+            savedPhysicalMode = nil
             savedOtherOrigins.removeAll()
             promotedForLock = false
         }
-        guard let origin = savedPhysicalOrigin, CGDisplayIsOnline(displayID) != 0 else { return }
+        guard let savedOrigin = savedPhysicalOrigin, CGDisplayIsOnline(displayID) != 0 else { return }
         var cfg: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
-        CGConfigureDisplayOrigin(cfg, displayID, Int32(origin.x.rounded()), Int32(origin.y.rounded()))
-        for (id, o) in savedOtherOrigins where CGDisplayIsOnline(id) != 0 {
+        if CGDisplayMirrorsDisplay(displayID) != kCGNullDirectDisplay {
+            CGConfigureDisplayMirrorOfDisplay(cfg, displayID, kCGNullDirectDisplay)
+        }
+        if let savedMode = savedPhysicalMode,
+           let curMode = CGDisplayCopyDisplayMode(displayID),
+           (curMode.width != savedMode.width || curMode.height != savedMode.height || curMode.pixelWidth != savedMode.pixelWidth) {
+            CGConfigureDisplayWithDisplayMode(cfg, displayID, savedMode, nil)
+        }
+        let activeOthers = savedOtherOrigins.filter { CGDisplayIsOnline($0.key) != 0 && CGDisplayIsActive($0.key) != 0 }
+        let targetOrigin = activeOthers.isEmpty ? .zero : savedOrigin
+        CGConfigureDisplayOrigin(cfg, displayID, Int32(targetOrigin.x.rounded()), Int32(targetOrigin.y.rounded()))
+        for (id, o) in activeOthers {
             CGConfigureDisplayOrigin(cfg, id, Int32(o.x.rounded()), Int32(o.y.rounded()))
         }
         let st = CGCompleteDisplayConfiguration(cfg, .forSession)
-        Log.info("topology: restored physical display \(displayID) to (\(Int(origin.x)),\(Int(origin.y))) -> \(st == .success ? "ok" : "err \(st.rawValue)")")
+        Log.info("topology: restored physical display \(displayID) to (\(Int(targetOrigin.x)),\(Int(targetOrigin.y))) -> \(st == .success ? "ok" : "err \(st.rawValue)")")
     }
 }
 

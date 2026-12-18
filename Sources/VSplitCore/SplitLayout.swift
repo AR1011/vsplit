@@ -166,8 +166,10 @@ public enum SplitPlanner {
         let clampedScale = max(1, min(2, scale))
         let safeHz = refreshRate > 1 ? refreshRate : 60.0
 
-        // Compute integer point widths summing exactly to pointWidth.
-        // Round each interior pane to an even point width when possible so HiDPI modes stay clean.
+        // Compute integer point widths summing strictly to pointWidth.
+        // Align interior panes to multiples of 8 points when pointWidth is divisible by 8 (true for 5120, 3840, 3440,
+        // 7680, etc.) so virtual display framebuffers and IOSurface strides stay cleanly aligned on Apple Silicon.
+        let align = (pointWidth % 8 == 0) ? 8 : ((pointWidth % 2 == 0) ? 2 : 1)
         var pointWidths: [Int] = []
         var usedPt = 0
         for i in 0..<ratios.count {
@@ -175,12 +177,14 @@ public enum SplitPlanner {
                 pointWidths.append(max(1, pointWidth - usedPt))
             } else {
                 var w = Int((Double(pointWidth) * ratios[i]).rounded())
-                // Prefer even point widths for clean framebuffer alignment.
-                if w % 2 != 0 && pointWidth % 2 == 0 {
-                    w += (w + 1 < pointWidth - usedPt) ? 1 : -1
+                if align > 1 {
+                    w = ((w + align / 2) / align) * align
                 }
                 let remainingMin = (ratios.count - 1 - i) * minW
                 w = max(minW, min(w, pointWidth - usedPt - remainingMin))
+                if align > 1 && w % align != 0 {
+                    w = max(minW, (w / align) * align)
+                }
                 pointWidths.append(w)
                 usedPt += w
             }
