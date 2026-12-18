@@ -208,5 +208,18 @@ runTest("Forward-compatible partial JSON config decoding preserves saved profile
     check(decoded.cursorGuardEnabled == true, "fills missing fields with defaults")
 }
 
+runTest("Clamshell mode always anchors V0 (Left) at (0,0) and V1 (Right) strictly to its right") {
+    let stalePhysical = CGRect(x: -1000, y: -1440, width: 5120, height: 1440)
+    let arrangement = TopologyPlanner.planArrangement(
+        physicalFrame: stalePhysical,
+        virtualSizes: [CGSize(width: 2560, height: 1440), CGSize(width: 2560, height: 1440)],
+        otherDisplayFrames: []
+    )
+    check(arrangement.virtualOrigins == [CGPoint(x: 0, y: 0), CGPoint(x: 2560, y: 0)], "V0=(0,0) and V1=(2560,0) in clamshell")
+    let parked = CGRect(origin: arrangement.parkedPhysicalOrigin, size: stalePhysical.size)
+    check(!TopologyPlanner.overlapsOrSharesEdge(parked, CGRect(x: 0, y: 0, width: 2560, height: 1440)), "no shared edge with V0")
+    check(!TopologyPlanner.overlapsOrSharesEdge(parked, CGRect(x: 2560, y: 0, width: 2560, height: 1440)), "no shared edge with V1")
+}
+
 print("Result: \(passed) assertions passed, \(failures) failed.")
 exit(failures == 0 ? 0 : 1)

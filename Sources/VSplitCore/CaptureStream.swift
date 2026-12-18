@@ -148,7 +148,8 @@ public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         cfg.colorSpaceName = colorSpaceName
         // `.zero` delivers at the virtual display's native refresh rate without beat-frequency frame drops.
         cfg.minimumFrameInterval = .zero
-        cfg.queueDepth = 3
+        // Depth 6 avoids ScreenCaptureKit IOSurface pool starvation when 2-3 panes run at 120-240 Hz.
+        cfg.queueDepth = 6
         cfg.showsCursor = true
         cfg.capturesAudio = false
 

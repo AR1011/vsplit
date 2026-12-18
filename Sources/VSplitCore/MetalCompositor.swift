@@ -45,7 +45,11 @@ public struct CompositorStats: Equatable, Sendable {
 
 /// Zero-copy Metal compositor that draws all virtual display IOSurfaces side-by-side into a single CAMetalLayer
 /// covering the physical monitor in one GPU render pass.
-/// All `CVMetalTextureCache` operations stay strictly serialized on `renderQueue`.
+///
+/// Pacing: A `CVDisplayLink` locked to the physical monitor's exact refresh clock (60/120/144/240 Hz) triggers
+/// at most ONE composite per physical refresh whenever one or more virtual panes delivered a new frame. This
+/// prevents 2-3 asynchronous ScreenCaptureKit streams from overflowing the 3-drawable pool and eliminates
+/// beat-frequency judder while keeping idle GPU usage at 0%.
 public final class MetalCompositor {
     public let layer = CAMetalLayer()
 
@@ -57,6 +61,7 @@ public final class MetalCompositor {
     private var textureCache: CVMetalTextureCache?
     private var framesSinceFlush = 0
 
+    private let physicalDisplayID: CGDirectDisplayID
     private let canvasSizePx: CGSize
     private let paneRectsPx: [CGRect]
     private let refreshRate: Double
@@ -75,6 +80,9 @@ public final class MetalCompositor {
     private var showSeamDivider: Bool
     private var firstFrameNotified = false
 
+    private var displayLink: CVDisplayLink?
+    private var displayLinkActive = false
+
     // Telemetry counters (protected by `lock`).
     private var paneFrameCounts: [Int]
     private var presentedCount = 0
@@ -88,6 +96,7 @@ public final class MetalCompositor {
     public var onFirstFrame: (() -> Void)?
 
     public init?(
+        physicalDisplayID: CGDirectDisplayID = 0,
         canvasSizePx: CGSize,
         paneRectsPx: [CGRect],
         refreshRate: Double,
@@ -102,6 +111,7 @@ public final class MetalCompositor {
             return nil
         }
 
+        self.physicalDisplayID = physicalDisplayID
         self.device = dev
         self.commandQueue = cmdQ
         self.canvasSizePx = canvasSizePx
@@ -153,7 +163,8 @@ public final class MetalCompositor {
         layer.presentsWithTransaction = false
         layer.contentsGravity = .resize
 
-        Log.info("metal: initialized \(Int(canvasSizePx.width))x\(Int(canvasSizePx.height))px panes=\(paneRectsPx.count) fmt=\(tenBit ? "bgr10a2" : "bgra8") vsync=\(displaySyncEnabled)")
+        startDisplayLink()
+        Log.info("metal: initialized \(Int(canvasSizePx.width))x\(Int(canvasSizePx.height))px panes=\(paneRectsPx.count) fmt=\(tenBit ? "bgr10a2" : "bgra8") vsync=\(displaySyncEnabled) displayLink=\(displayLinkActive)")
         startStatsTimer()
     }
 
@@ -162,6 +173,7 @@ public final class MetalCompositor {
     }
 
     public func stop() {
+        stopDisplayLink()
         statsTimer?.cancel()
         statsTimer = nil
 
@@ -194,16 +206,18 @@ public final class MetalCompositor {
         guard !stopped else { lock.unlock(); return }
         showSeamDivider = show
         submittedSeq &+= 1
-        let shouldRedraw = !renderScheduled
-        if shouldRedraw { renderScheduled = true }
+        let shouldTriggerNow = !displayLinkActive && !renderScheduled
+        if shouldTriggerNow { renderScheduled = true }
         lock.unlock()
 
-        if shouldRedraw {
+        if shouldTriggerNow {
             renderQueue.async { [weak self] in self?.renderFrame() }
         }
     }
 
-    /// Supplies a freshly captured IOSurface pixel buffer for `paneIndex` and schedules a coalesced GPU present.
+    /// Supplies a freshly captured IOSurface pixel buffer for `paneIndex`.
+    /// When `CVDisplayLink` is active, this simply records the latest buffer in O(1) without stalling capture;
+    /// the next physical VSync tick composites all updated panes together in a single GPU pass.
     public func submitFrame(paneIndex: Int, pixelBuffer: CVPixelBuffer, capturedSec: Double) {
         lock.lock()
         if stopped || paneIndex >= latestBuffers.count {
@@ -212,13 +226,12 @@ public final class MetalCompositor {
         }
         latestBuffers[paneIndex] = pixelBuffer
         paneFrameCounts[paneIndex] += 1
-        // Preserve the oldest unpresented capture timestamp so coalesced panes don't under-report wait time.
         if oldestPendingCaptureSec == 0 || capturedSec < oldestPendingCaptureSec {
             oldestPendingCaptureSec = capturedSec
         }
         submittedSeq &+= 1
-        let shouldSchedule = !renderScheduled
-        if shouldSchedule { renderScheduled = true }
+        let shouldTriggerNow = !displayLinkActive && !renderScheduled
+        if shouldTriggerNow { renderScheduled = true }
         var firstCallback: (() -> Void)?
         if !firstFrameNotified {
             firstFrameNotified = true
@@ -229,7 +242,7 @@ public final class MetalCompositor {
         if let firstCallback {
             DispatchQueue.main.async { firstCallback() }
         }
-        if shouldSchedule {
+        if shouldTriggerNow {
             renderQueue.async { [weak self] in self?.renderFrame() }
         }
     }
@@ -257,6 +270,50 @@ public final class MetalCompositor {
         }
     }
 
+    // MARK: - CVDisplayLink Pacing
+
+    private func startDisplayLink() {
+        guard physicalDisplayID != 0 else { return }
+        var link: CVDisplayLink?
+        guard CVDisplayLinkCreateWithCGDisplay(physicalDisplayID, &link) == kCVReturnSuccess,
+              let link else {
+            return
+        }
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+        let err = CVDisplayLinkSetOutputCallback(link, { _, _, _, _, _, ctx -> CVReturn in
+            guard let ctx else { return kCVReturnSuccess }
+            let me = Unmanaged<MetalCompositor>.fromOpaque(ctx).takeUnretainedValue()
+            me.displayLinkTick()
+            return kCVReturnSuccess
+        }, userInfo)
+        guard err == kCVReturnSuccess, CVDisplayLinkStart(link) == kCVReturnSuccess else {
+            return
+        }
+        self.displayLink = link
+        self.displayLinkActive = true
+    }
+
+    private func stopDisplayLink() {
+        displayLinkActive = false
+        if let link = displayLink {
+            CVDisplayLinkStop(link)
+            displayLink = nil
+        }
+    }
+
+    private func displayLinkTick() {
+        lock.lock()
+        if stopped || renderScheduled || submittedSeq == renderedSeq {
+            lock.unlock()
+            return
+        }
+        renderScheduled = true
+        lock.unlock()
+        renderQueue.async { [weak self] in self?.renderFrame() }
+    }
+
+    // MARK: - Render Pass
+
     private func renderFrame() {
         lock.lock()
         if stopped {
@@ -270,13 +327,12 @@ public final class MetalCompositor {
         guard let drawable = layer.nextDrawable() else {
             lock.lock()
             let hasPending = !stopped && submittedSeq != renderedSeq
+            let retryNow = !displayLinkActive && hasPending
             droppedCount += 1
-            if !hasPending {
-                renderScheduled = false
-            }
+            renderScheduled = retryNow
             lock.unlock()
-            // If a newer frame arrived while waiting for a drawable, retry shortly so static content never gets stuck.
-            if hasPending {
+            // When DisplayLink is active, the very next physical VSync tick will automatically pick up pending frames.
+            if retryNow {
                 renderQueue.asyncAfter(deadline: .now() + 0.008) { [weak self] in
                     self?.renderFrame()
                 }
@@ -341,7 +397,6 @@ public final class MetalCompositor {
             }
             retainedTextures.append(cvTex)
 
-            // Edge-to-edge integer rounding guarantees zero +/-1px gaps between adjacent viewports.
             let x0 = (Double(rect.minX) * scaleX).rounded()
             let x1 = (Double(rect.maxX) * scaleX).rounded()
             let y0 = (Double(rect.minY) * scaleY).rounded()
@@ -397,7 +452,6 @@ public final class MetalCompositor {
         }
 
         cmd.present(drawable)
-        // Retain CVMetalTexture handles until GPU finishes reading the underlying IOSurfaces.
         cmd.addCompletedHandler { _ in
             _ = retainedTextures
         }

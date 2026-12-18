@@ -100,34 +100,32 @@ private final class CanvasHostView: NSView {
     init(frame: NSRect, metalLayer: CAMetalLayer) {
         self.metalLayer = metalLayer
         super.init(frame: frame)
+        // Use the CAMetalLayer directly as this view's backing layer (not a sublayer) so WindowServer can
+        // promote the full-bleed canvas to Direct-to-Display scanout with zero extra compositor copy.
         wantsLayer = true
-        let root = CALayer()
-        root.backgroundColor = NSColor.black.cgColor
-        layer = root
-        metalLayer.frame = bounds
-        metalLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        root.addSublayer(metalLayer)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func makeBackingLayer() -> CALayer {
+        metalLayer
+    }
 
     func updateScale(_ scale: CGFloat) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         metalLayer.contentsScale = max(1, scale)
-        metalLayer.frame = bounds
         CATransaction.commit()
     }
 
     override func layout() {
         super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        metalLayer.frame = bounds
         if let s = window?.backingScaleFactor {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             metalLayer.contentsScale = s
+            CATransaction.commit()
         }
-        CATransaction.commit()
     }
 
     override func updateTrackingAreas() {

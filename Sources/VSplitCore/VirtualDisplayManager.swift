@@ -52,21 +52,22 @@ public final class VirtualDisplay {
         settings.hiDPI = spec.scale > 1 ? 1 : 0
 
         let hz = spec.refreshRate > 1 ? spec.refreshRate : 60.0
-        var modes: [CGVirtualDisplayMode] = [
+        var candidateRates: [Double] = [hz]
+        // Offer 120 Hz intermediate rate if physical monitor is > 120 Hz (e.g. 144/240 Hz OLEDs)
+        // in case CGVirtualDisplay caps virtual refresh rates at 120 Hz, so we never drop straight to 60 Hz.
+        if hz > 121.0 {
+            candidateRates.append(120.0)
+        }
+        if abs(hz - 60.0) >= 1.0 {
+            candidateRates.append(60.0)
+        }
+        settings.modes = candidateRates.map { rate in
             CGVirtualDisplayMode(
                 width: UInt32(spec.pointWidth),
                 height: UInt32(spec.pointHeight),
-                refreshRate: hz
+                refreshRate: rate
             )
-        ]
-        if abs(hz - 60.0) >= 1.0 {
-            modes.append(CGVirtualDisplayMode(
-                width: UInt32(spec.pointWidth),
-                height: UInt32(spec.pointHeight),
-                refreshRate: 60.0
-            ))
         }
-        settings.modes = modes
 
         guard vd.apply(settings) else {
             Log.error("CGVirtualDisplay applySettings failed for '\(spec.name)' (id=\(vd.displayID))")
@@ -83,16 +84,16 @@ public final class VirtualDisplay {
         let modes = (CGDisplayCopyAllDisplayModes(displayID, opts) as? [CGDisplayMode]) ?? []
         let targetHz = spec.refreshRate > 1 ? spec.refreshRate : 60.0
 
-        let chosen = modes.first { mode in
-            mode.width == spec.pointWidth
-                && mode.height == spec.pointHeight
-                && mode.pixelWidth == spec.pixelWidth
-                && abs(mode.refreshRate - targetHz) < 1.5
-        } ?? modes.first { mode in
+        let matching = modes.filter { mode in
             mode.width == spec.pointWidth
                 && mode.height == spec.pointHeight
                 && mode.pixelWidth == spec.pixelWidth
         }
+
+        // Pick exact target refresh rate if available, otherwise the highest refresh rate <= targetHz (e.g. 120Hz on 144Hz panel).
+        let chosen = matching.first(where: { abs($0.refreshRate - targetHz) < 1.5 })
+            ?? matching.filter({ $0.refreshRate <= targetHz + 1.5 }).max(by: { $0.refreshRate < $1.refreshRate })
+            ?? matching.max(by: { $0.refreshRate < $1.refreshRate })
 
         guard let mode = chosen else {
             let summary = modes.map { "\($0.width)x\($0.height)/\($0.pixelWidth)px@\(Int($0.refreshRate.rounded()))" }

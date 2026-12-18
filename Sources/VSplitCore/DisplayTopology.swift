@@ -22,17 +22,20 @@ public enum TopologyPlanner {
         return false
     }
 
-    /// Places `virtualSizes` side-by-side starting at `physicalFrame.origin` (taking the physical monitor's exact
-    /// place in the user's arrangement), and parks the physical monitor touching only a corner (zero shared edge)
-    /// against ALL occupied displays (both virtual displays and other real monitors like a MacBook built-in screen).
+    /// Places `virtualSizes` side-by-side starting at `physicalFrame.origin` (or `(0, 0)` when no other display
+    /// occupies the primary origin, such as clamshell mode — preventing CoreGraphics from arbitrarily re-normalizing
+    /// and swapping virtual displays), and parks the physical monitor touching only a corner (zero shared edge).
     public static func planArrangement(
         physicalFrame: CGRect,
         virtualSizes: [CGSize],
         otherDisplayFrames: [CGRect]
     ) -> Arrangement {
+        let hasOtherPrimary = otherDisplayFrames.contains { abs($0.minX) < 1.0 && abs($0.minY) < 1.0 }
+        let startOrigin = hasOtherPrimary ? physicalFrame.origin : .zero
+
         var virtualOrigins: [CGPoint] = []
-        var x = physicalFrame.minX
-        let y = physicalFrame.minY
+        var x = startOrigin.x
+        let y = startOrigin.y
         var virtualFrames: [CGRect] = []
         for size in virtualSizes {
             let origin = CGPoint(x: x.rounded(), y: y.rounded())
@@ -107,11 +110,13 @@ public final class DisplayTopology {
         }
 
         var otherFrames: [CGRect] = []
+        var activeOtherIDs = Set<CGDirectDisplayID>()
         for id in activeIDs.prefix(Int(count)) {
             if id == physical.displayID || virtualIDSet.contains(id) { continue }
             if DisplayEnumerator.isVSplitVirtual(id) { continue }
             if CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay { continue }
             let b = CGDisplayBounds(id)
+            activeOtherIDs.insert(id)
             if isNewMonitor || savedOtherOrigins[id] == nil {
                 savedOtherOrigins[id] = b.origin
             }
@@ -119,7 +124,14 @@ public final class DisplayTopology {
             otherFrames.append(CGRect(origin: anchorOrigin, size: b.size))
         }
 
-        let baseOrigin = savedPhysicalOrigin ?? physical.bounds.origin
+        // In clamshell mode (no other active displays), always anchor V0 (VSplit Left) at (0, 0) so WindowServer
+        // never re-normalizes display origins and swaps VSplit Left / VSplit Right.
+        let baseOrigin: CGPoint
+        if otherFrames.isEmpty {
+            baseOrigin = .zero
+        } else {
+            baseOrigin = savedPhysicalOrigin ?? physical.bounds.origin
+        }
         let baseFrame = CGRect(origin: baseOrigin, size: CGSize(width: physical.pointWidth, height: physical.pointHeight))
         let arrangement = TopologyPlanner.planArrangement(
             physicalFrame: baseFrame,
@@ -144,7 +156,7 @@ public final class DisplayTopology {
             CGConfigureDisplayOrigin(cfg, vd.displayID, Int32(origin.x.rounded()), Int32(origin.y.rounded()))
         }
 
-        for (id, origin) in savedOtherOrigins where CGDisplayIsOnline(id) != 0 {
+        for (id, origin) in savedOtherOrigins where activeOtherIDs.contains(id) {
             CGConfigureDisplayOrigin(cfg, id, Int32(origin.x.rounded()), Int32(origin.y.rounded()))
         }
 
@@ -162,9 +174,27 @@ public final class DisplayTopology {
         }
 
         let actualPhys = CGDisplayBounds(physical.displayID)
-        let actualVirts = virtuals.map { "\($0.displayID)@\(Int(CGDisplayBounds($0.displayID).minX)),\(Int(CGDisplayBounds($0.displayID).minY))" }
+        let actualVirts = virtuals.map { "\($0.spec.name)(\($0.displayID))@\(Int(CGDisplayBounds($0.displayID).minX)),\(Int(CGDisplayBounds($0.displayID).minY))" }
             .joined(separator: " ")
         Log.info("topology: applied virtuals=[\(actualVirts)] parked physical \(physical.displayID) -> requested (\(Int(arrangement.parkedPhysicalOrigin.x)),\(Int(arrangement.parkedPhysicalOrigin.y))) actual (\(Int(actualPhys.minX)),\(Int(actualPhys.minY)))")
+        return true
+    }
+
+    /// Returns true if all virtual displays are arranged strictly left-to-right in pane order (`V0 | V1 [| V2]`),
+    /// aligned horizontally, and non-overlapping with the parked physical display.
+    public func areVirtualsOrderedLeftToRight(virtuals: [VirtualDisplay], physicalID: CGDirectDisplayID) -> Bool {
+        guard virtuals.count >= 2 else { return true }
+        let vBounds = virtuals.map { CGDisplayBounds($0.displayID) }
+        let pBounds = CGDisplayBounds(physicalID)
+        for i in 1..<vBounds.count {
+            let prev = vBounds[i - 1]
+            let curr = vBounds[i]
+            // Must sit strictly to the right, contiguous at the split seam, and aligned vertically.
+            if abs(curr.minX - prev.maxX) > 4.0 { return false }
+            if abs(curr.minY - prev.minY) > 4.0 { return false }
+        }
+        // Physical display must not overlap any virtual display.
+        if vBounds.contains(where: { $0.intersects(pBounds) }) { return false }
         return true
     }
 

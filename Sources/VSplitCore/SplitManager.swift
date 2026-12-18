@@ -535,11 +535,36 @@ public final class SplitManager: ObservableObject {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             guard let self, self.generation == gen, !self.isSystemPaused else { return }
+            self.verifyAndRepairVirtualOrder(expectedGen: gen, reason: "post-activation 0.35s")
             self.canvasWindow?.syncToPhysicalScreen()
             self.cursorGuard.rescueIfOnPhysical(initialActivation: true)
         }
 
+        // Second check at +1.1s catches WindowServer asynchronously restoring a stale cached clamshell order.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { [weak self] in
+            guard let self, self.generation == gen, !self.isSystemPaused else { return }
+            self.verifyAndRepairVirtualOrder(expectedGen: gen, reason: "post-activation 1.1s")
+        }
+
         Log.info("split active: '\(display.name)' -> \(specs.count) virtual display(s) \(info.virtualDisplayIDs)")
+    }
+
+    /// Checks that virtual displays are genuinely ordered left-to-right (`VSplit Left` | `VSplit Right` [| ...])
+    /// and re-applies the topology if WindowServer swapped them (e.g., on MacBook lid close in clamshell mode).
+    private func verifyAndRepairVirtualOrder(expectedGen: UInt64? = nil, reason: String) {
+        if let expectedGen, expectedGen != generation { return }
+        guard !isSystemPaused, case .active(let info) = state else { return }
+        let vds = virtualDisplays.displays
+        guard vds.count >= 2 else { return }
+        guard !topology.areVirtualsOrderedLeftToRight(virtuals: vds, physicalID: info.physical.displayID) else {
+            return
+        }
+        Log.warn("topology: virtual displays out of left-to-right order (\(reason)); repairing arrangement")
+        suppressReconfigUntil = Date().addingTimeInterval(1.5)
+        topology.applySplitArrangement(physical: info.physical, virtuals: vds)
+        canvasWindow?.syncToPhysicalScreen()
+        cursorGuard.refreshBounds()
+        cursorGuard.rescueIfOnPhysical(initialActivation: false)
     }
 
     private func startCaptureAndCanvas(
@@ -557,6 +582,7 @@ public final class SplitManager: ObservableObject {
         let canonicalColorSpace = CGColorSpace(name: canonicalName)
 
         guard let comp = MetalCompositor(
+            physicalDisplayID: display.displayID,
             canvasSizePx: CGSize(width: display.pixelWidth, height: display.pixelHeight),
             paneRectsPx: info.panes.map(\.canvasRectPx),
             refreshRate: display.refreshRate,
@@ -800,6 +826,9 @@ public final class SplitManager: ObservableObject {
                     guard let self, case .active = self.state, !self.isSystemPaused else { return }
                     self.canvasWindow?.syncToPhysicalScreen()
                     self.cursorGuard.refreshBounds()
+                    if Date() >= self.suppressReconfigUntil {
+                        self.verifyAndRepairVirtualOrder(reason: "screen parameters change")
+                    }
                 }
             }
         )
@@ -863,6 +892,9 @@ public final class SplitManager: ObservableObject {
                 Log.info("physical monitor '\(updated.name)' mode changed (\(updated.resolutionSummary)); rebuilding split")
                 activate(display: updated, layout: info.layout, saveProfile: false, force: true)
             } else {
+                // Closing/opening the MacBook lid triggers a settled display change without changing the ultrawide's
+                // resolution — verify virtual displays are still strictly left-to-right and repair immediately if swapped.
+                verifyAndRepairVirtualOrder(reason: "settled display change")
                 canvasWindow?.syncToPhysicalScreen()
                 cursorGuard.refreshBounds()
             }

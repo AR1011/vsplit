@@ -466,6 +466,7 @@ private enum CLIMode {
 
                 // Spin up real MetalCompositor + CanvasWindow and feed zero-copy IOSurface BGRA frames at target Hz.
                 guard let comp = MetalCompositor(
+                    physicalDisplayID: target.displayID,
                     canvasSizePx: CGSize(width: target.pixelWidth, height: target.pixelHeight),
                     paneRectsPx: panes.map(\.canvasRectPx),
                     refreshRate: target.refreshRate,
