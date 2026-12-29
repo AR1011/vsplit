@@ -1120,7 +1120,7 @@ public final class SplitManager: ObservableObject {
 
         var streams: [any PaneCaptureControlling] = []
         let captureColorSpace: CFString? = canonicalName
-        let captureQueueDepth = 4
+        let captureQueueDepth = 5
         activePaneIndex = env.enableCursorTrackers ? preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs) : 0
         for vd in virtuals {
             let cap = makePaneCapture(
@@ -1266,7 +1266,7 @@ public final class SplitManager: ObservableObject {
             ? CGColorSpace.displayP3
             : CGColorSpace.sRGB
         let captureColorSpace: CFString? = canonicalName
-        let captureQueueDepth = 4
+        let captureQueueDepth = 5
         for cap in captures { cap.stop() }
         var fresh: [any PaneCaptureControlling] = []
         for vd in vds {

@@ -131,6 +131,8 @@ private final class CanvasHostView: NSView {
     private let backingLayer: CALayer
     private var cursorLayer: CALayer?
     private var liveScale: CGFloat?
+    private var lastAppliedBounds: CGRect = .zero
+    private var lastAppliedScale: CGFloat = 0
     private var lastCursorProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
     private var lastCanvasSizePx: CGSize = .zero
 
@@ -216,6 +218,9 @@ private final class CanvasHostView: NSView {
     func updateScale(_ scale: CGFloat) {
         let clamped = max(1, scale)
         liveScale = clamped
+        guard bounds != lastAppliedBounds || abs(clamped - lastAppliedScale) > 0.001 else { return }
+        lastAppliedBounds = bounds
+        lastAppliedScale = clamped
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         backingLayer.contentsScale = clamped
@@ -227,12 +232,16 @@ private final class CanvasHostView: NSView {
     override func layout() {
         super.layout()
         let scale = liveScale ?? window?.backingScaleFactor ?? 1
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        backingLayer.contentsScale = scale
-        cursorLayer?.contentsScale = scale
-        CATransaction.commit()
-        compositor.updateRootLayout(bounds: bounds, scale: scale)
+        if bounds != lastAppliedBounds || abs(scale - lastAppliedScale) > 0.001 {
+            lastAppliedBounds = bounds
+            lastAppliedScale = scale
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            backingLayer.contentsScale = scale
+            cursorLayer?.contentsScale = scale
+            CATransaction.commit()
+            compositor.updateRootLayout(bounds: bounds, scale: scale)
+        }
         if lastCursorProjected.visible {
             updateCursorPosition(lastCursorProjected, canvasSizePx: lastCanvasSizePx)
         }

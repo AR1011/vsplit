@@ -184,13 +184,14 @@ public final class CursorGuard {
     @discardableResult
     public func checkPointer(cocoaLocation: NSPoint) -> CGPoint? {
         guard enabled, physicalID != 0, !cachedVirtualBounds.isEmpty else { return nil }
-        // Hold Ctrl+Opt+Shift as an emergency bypass if a user ever wants to reach the parked monitor.
-        let mods = NSEvent.modifierFlags.intersection([.control, .option, .shift])
-        if mods == [.control, .option, .shift] { return nil }
 
         let h = cachedPrimaryHeight > 0 ? cachedPrimaryHeight : CGDisplayBounds(CGMainDisplayID()).height
         let pos = CGPoint(x: cocoaLocation.x, y: h - cocoaLocation.y)
         if isInsidePhysical(pos) {
+            // Hold Ctrl+Opt+Shift as an emergency bypass if a user ever wants to reach the parked monitor.
+            // Checked only when actually inside the parked display so normal mouse moves do 0 AppKit calls.
+            let mods = NSEvent.modifierFlags.intersection([.control, .option, .shift])
+            if mods == [.control, .option, .shift] { return nil }
             let now = nowNs()
             guard now &- lastWarpNs > 5_000_000 else { return nil }
             if let target = CursorMapper.redirectPoint(

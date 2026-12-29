@@ -127,7 +127,14 @@ public final class CursorOverlayTracker {
     private var lastSystemVisible: Bool = true
     private var lastMouseCocoa: NSPoint = NSPoint(x: -1e9, y: -1e9)
     private var lastMovementSec: Double = 0
-    private var isIdlePolling = false
+    private var lastLiveEventSec: Double = 0
+    private var lastSeedCheckSec: Double = 0
+    private enum PollMode {
+        case stopped
+        case active
+        case idleVisible
+    }
+    private var pollMode: PollMode = .stopped
     private var pollTickCount: UInt64 = 0
     private var lastProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
     private var lastActivePaneIndex: Int = -1
@@ -162,13 +169,15 @@ public final class CursorOverlayTracker {
         self.lastSystemVisible = true
         self.lastMouseCocoa = NSPoint(x: -1e9, y: -1e9)
         self.lastMovementSec = CACurrentMediaTime()
-        self.isIdlePolling = false
+        self.lastLiveEventSec = 0
+        self.lastSeedCheckSec = 0
+        self.pollMode = .stopped
         self.pollTickCount = 0
         refreshBounds()
         pollCursorShape(force: true)
         emitCurrentPosition(force: true)
 
-        installPollTimer(idle: false)
+        installPollTimer(mode: .active)
 
         let mask: NSEvent.EventTypeMask = [
             .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
@@ -183,43 +192,81 @@ public final class CursorOverlayTracker {
         }
     }
 
-    private func installPollTimer(idle: Bool) {
+    private func installPollTimer(mode: PollMode) {
+        guard pollMode != mode || (mode != .stopped && shapeTimer == nil) else { return }
         shapeTimer?.invalidate()
         shapeTimer = nil
-        isIdlePolling = idle
-        if idle {
-            // Suspend polling completely when the pointer is stationary (0 Hz wakeups on an idle desktop;
-            // wakes immediately on the next global/local NSEvent mouse move or programmatic refresh).
+        pollMode = mode
+
+        switch mode {
+        case .stopped:
+            // 0 Hz wakeups when cursor is hidden or outside virtual displays.
             return
-        }
-        // 60 Hz during active pointer movement (catches Mission Control / menu tracking where NSEvent monitors pause),
-        // suspending automatically after 0.6s of pointer stillness.
-        let interval: TimeInterval = 1.0 / 60.0
-        let shapeStride: UInt64 = (CursorSeedBridge.currentSeed != nil) ? 2 : 6
-        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.pollTickCount &+= 1
-            let loc = NSEvent.mouseLocation
-            let moved = abs(loc.x - self.lastMouseCocoa.x) > 0.1 || abs(loc.y - self.lastMouseCocoa.y) > 0.1
-            if moved {
-                self.lastMovementSec = CACurrentMediaTime()
-                self.emitCurrentPosition(force: false, explicitCocoa: loc)
-            } else if (CACurrentMediaTime() - self.lastMovementSec) > 0.6 {
-                self.installPollTimer(idle: true)
-                return
-            }
-            if self.pollTickCount % shapeStride == 0 {
+        case .idleVisible:
+            // Lightweight 2 Hz check while cursor rests visible over a virtual display so hiding the cursor
+            // during typing / fullscreen video, stationary hover-shape updates, and programmatic/Universal Control
+            // pointer warps are never missed, dropping to 0 Hz as soon as the cursor hides or leaves the split.
+            let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                let loc = NSEvent.mouseLocation
+                if abs(loc.x - self.lastMouseCocoa.x) > 0.1 || abs(loc.y - self.lastMouseCocoa.y) > 0.1 {
+                    self.lastMovementSec = CACurrentMediaTime()
+                    self.installPollTimer(mode: .active)
+                    self.emitCurrentPosition(force: false, explicitCocoa: loc)
+                    return
+                }
                 self.pollCursorShape(force: false)
+                if !self.lastSystemVisible || !self.lastProjected.visible {
+                    self.installPollTimer(mode: .stopped)
+                }
             }
+            RunLoop.main.add(t, forMode: .common)
+            shapeTimer = t
+        case .active:
+            // 60 Hz fallback during active pointer movement (catches Mission Control / menu tracking where
+            // NSEvent monitors pause), skipping redundant position polls while live NSEvents are actively flowing.
+            let interval: TimeInterval = 1.0 / 60.0
+            let shapeStride: UInt64 = (CursorSeedBridge.currentSeed != nil) ? 2 : 6
+            let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.pollTickCount &+= 1
+                let now = CACurrentMediaTime()
+                if (now - self.lastLiveEventSec) >= 0.045 {
+                    let loc = NSEvent.mouseLocation
+                    let moved = abs(loc.x - self.lastMouseCocoa.x) > 0.1 || abs(loc.y - self.lastMouseCocoa.y) > 0.1
+                    if moved {
+                        self.lastMovementSec = now
+                        self.emitCurrentPosition(force: false, explicitCocoa: loc)
+                    } else if (now - self.lastMovementSec) > 0.6 {
+                        self.installPollTimer(mode: (self.lastSystemVisible && self.lastProjected.visible) ? .idleVisible : .stopped)
+                        return
+                    }
+                }
+                if self.pollTickCount % shapeStride == 0 {
+                    self.pollCursorShape(force: false)
+                }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            shapeTimer = t
         }
-        RunLoop.main.add(t, forMode: .common)
-        shapeTimer = t
     }
 
     private func handleLiveMouseEvent() {
-        lastMovementSec = CACurrentMediaTime()
-        if isIdlePolling {
-            installPollTimer(idle: false)
+        let now = CACurrentMediaTime()
+        lastMovementSec = now
+        lastLiveEventSec = now
+        if pollMode != .active {
+            installPollTimer(mode: .active)
+        }
+        // Moving the mouse unhides the system cursor after typing — immediately re-sync visibility if hidden.
+        if !lastSystemVisible {
+            pollCursorShape(force: false)
+        } else if CursorSeedBridge.currentSeed != nil && (now - lastSeedCheckSec) >= (1.0 / 60.0) {
+            // Instant cursor shape transitions (arrow -> I-beam -> hand -> resize) with a single shared-memory read.
+            lastSeedCheckSec = now
+            if let seedFn = CursorSeedBridge.currentSeed, seedFn() != lastCursorSeed {
+                pollCursorShape(force: false)
+            }
         }
         emitCurrentPosition(force: false)
     }
@@ -227,6 +274,7 @@ public final class CursorOverlayTracker {
     public func stop() {
         shapeTimer?.invalidate()
         shapeTimer = nil
+        pollMode = .stopped
         if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
         if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
         if lastProjected.visible {
@@ -245,8 +293,8 @@ public final class CursorOverlayTracker {
     public func wakePolling() {
         guard !virtualIDs.isEmpty else { return }
         lastMovementSec = CACurrentMediaTime()
-        if isIdlePolling || shapeTimer == nil {
-            installPollTimer(idle: false)
+        if pollMode != .active || shapeTimer == nil {
+            installPollTimer(mode: .active)
         }
     }
 
@@ -341,7 +389,7 @@ public final class CursorOverlayTracker {
     private func emitProjected(cgPoint: CGPoint, force: Bool) {
         guard !cachedVirtualBounds.isEmpty else { return }
         let projected: CursorCanvasProjector.ProjectedCursor
-        if !CursorSeedBridge.isVisible {
+        if !lastSystemVisible {
             projected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
         } else {
             projected = CursorCanvasProjector.project(
