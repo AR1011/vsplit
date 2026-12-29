@@ -390,7 +390,9 @@ public struct SettingsRootView: View {
                         || manager.updateInstallState == .installing {
                         ProgressView().controlSize(.small)
                     } else if case .updateAvailable(_, _, let pageURL, let zipURL, let shaURL) = manager.updateStatus {
-                        if zipURL != nil, shaURL != nil, UpdateChecker.canSelfUpdate {
+                        if case .failed = manager.updateInstallState {
+                            Button("Download…") { NSWorkspace.shared.open(pageURL) }
+                        } else if zipURL != nil, shaURL != nil, UpdateChecker.canSelfUpdate {
                             Button("Install & Relaunch") {
                                 manager.installAvailableUpdate()
                             }

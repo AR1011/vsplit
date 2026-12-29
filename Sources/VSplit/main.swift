@@ -849,6 +849,21 @@ private final class AnimatedLoadView: NSView {
 
 // MARK: - Main Entry Point
 
+// When relaunched by VSplit's 1-click self-updater, wait briefly for the old process to finish exiting
+// before initializing the status bar item, global hotkeys, and virtual displays.
+if let idx = CommandLine.arguments.firstIndex(of: "--wait-for-pid"),
+   idx + 1 < CommandLine.arguments.count,
+   let oldPID = pid_t(CommandLine.arguments[idx + 1]),
+   oldPID > 1,
+   oldPID != ProcessInfo.processInfo.processIdentifier {
+    for _ in 0..<100 {
+        if kill(oldPID, 0) != 0 && errno == ESRCH {
+            break
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+}
+
 if !CLIMode.handleIfNeeded() {
     MainActor.assumeIsolated {
         let app = NSApplication.shared

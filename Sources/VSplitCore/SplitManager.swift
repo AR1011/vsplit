@@ -1481,8 +1481,7 @@ public final class SplitManager: ObservableObject {
             || s.maxLatencyMs >= 45.0
             || s.maxCommitMs >= 10.0
             || s.droppedFrames > 0
-            || s.coalescedFrames >= 10
-            || (s.refreshRate >= 90.0 && !lastMissionControlActive && s.compositeFPS >= 5.0 && s.compositeFPS < 45.0 && maxPaneFPS >= 5.0)
+            || s.coalescedFrames >= 15
 
         let shouldLogSpike = isLagSpike && now.timeIntervalSince(lastPerfSpikeAt) >= 4.0
         let shouldLogHeartbeat = !shouldLogSpike && now.timeIntervalSince(lastPerfHeartbeatAt) >= 15.0

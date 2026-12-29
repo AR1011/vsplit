@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 import Security
@@ -151,11 +152,8 @@ public enum UpdateChecker {
 
         let stageDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("vsplit-update-\(UUID().uuidString)", isDirectory: true)
-        var handoffToHelper = false
         defer {
-            if !handoffToHelper {
-                try? FileManager.default.removeItem(at: stageDir)
-            }
+            try? FileManager.default.removeItem(at: stageDir)
         }
 
         do {
@@ -213,53 +211,76 @@ public enum UpdateChecker {
             }
 
             onState(.installing)
-            Log.info("updater: verified VSplit \(stagedVer) (Team \(teamID), SHA-256 ok, Gatekeeper ok); preparing atomic swap")
+            Log.info("updater: verified VSplit \(stagedVer) (Team \(teamID), SHA-256 ok, Gatekeeper ok); performing atomic in-process swap")
 
-            // Cleanly tear down any active virtual display split BEFORE exiting so the physical monitor is restored.
+            // 6. Stage onto the same volume via Apple's itemReplacementDirectory and atomically replace `appURL`
+            //    IN-PROCESS before tearing down or exiting. Running inside VSplit's own signed process avoids child
+            //    shell App Management TCC denials and LaunchServices job reaping, and surfaces any permission error
+            //    directly in the UI without closing the app.
+            let fm = FileManager.default
+            let replaceDir = try fm.url(
+                for: .itemReplacementDirectory,
+                in: .userDomainMask,
+                appropriateFor: appURL,
+                create: true
+            )
+            defer { try? fm.removeItem(at: replaceDir) }
+
+            let sameVolumeApp = replaceDir.appendingPathComponent("VSplit.app", isDirectory: true)
+            guard runProcess("/usr/bin/ditto", [stagedApp.path, sameVolumeApp.path]) == 0 else {
+                return .failure(updateError("Failed to prepare replacement app bundle on \(parentDir.path)."))
+            }
+
+            do {
+                _ = try fm.replaceItemAt(
+                    appURL,
+                    withItemAt: sameVolumeApp,
+                    backupItemName: nil,
+                    options: [.usingNewMetadataOnly]
+                )
+            } catch {
+                Log.error("updater: replaceItemAt failed for \(appURL.path): \(error.localizedDescription)")
+                return .failure(updateError("Could not replace VSplit.app (\(error.localizedDescription)). Click Download… to install manually."))
+            }
+
+            // Read Info.plist directly from disk (bypassing CFBundle's in-memory cache of Bundle.main) to confirm swap.
+            let onDiskPlistURL = appURL.appendingPathComponent("Contents/Info.plist")
+            guard let plistData = try? Data(contentsOf: onDiskPlistURL),
+                  let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+                  (plist["CFBundleShortVersionString"] as? String) == expectedVersion else {
+                Log.error("updater: on-disk Info.plist verification failed after replaceItemAt")
+                return .failure(updateError("Update swap could not be verified on disk. Click Download… to install manually."))
+            }
+
+            // Cleanly tear down any active virtual display split BEFORE launching the new instance and exiting.
             await MainActor.run {
                 prepareForExit()
             }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 250_000_000)
 
-            // 6. Launch detached atomic swap & relaunch helper (all paths passed strictly as argv, zero shell interpolation).
-            let script = """
-            PID="$1"; TARGET="$2"; STAGED="$3"; STAGE_DIR="$4"; BACKUP="${TARGET}.vsplit-prev"
-            i=0
-            while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 150 ]; do
-              sleep 0.1
-              i=$((i + 1))
-            done
-            rm -rf "$BACKUP"
-            if mv "$TARGET" "$BACKUP"; then
-              if mv "$STAGED" "$TARGET"; then
-                rm -rf "$BACKUP" "$STAGE_DIR"
-                open -n "$TARGET"
-                exit 0
-              else
-                mv "$BACKUP" "$TARGET" 2>/dev/null || true
-              fi
-            fi
-            rm -rf "$STAGE_DIR"
-            exit 1
-            """
-            let helper = Process()
-            helper.executableURL = URL(fileURLWithPath: "/bin/sh")
-            helper.arguments = [
-                "-c",
-                script,
-                "vsplit-updater",
-                String(ProcessInfo.processInfo.processIdentifier),
-                appURL.path,
-                stagedApp.path,
-                stageDir.path,
-            ]
-            helper.standardInput = FileHandle.nullDevice
-            helper.standardOutput = FileHandle.nullDevice
-            helper.standardError = FileHandle.nullDevice
-            try helper.run()
-            handoffToHelper = true
+            // 7. Launch the updated app in its own independent LaunchServices job, passing our PID so the new
+            //    instance waits cleanly for this process to finish exiting before starting its menu bar & splits.
+            //    Use the non-blocking callback overload (do NOT await LaunchServices' launch completion, since
+            //    the new instance waits for our PID to exit before entering `NSApp.run()`).
+            let currentPID = String(ProcessInfo.processInfo.processIdentifier)
+            await MainActor.run {
+                let openCfg = NSWorkspace.OpenConfiguration()
+                openCfg.createsNewApplicationInstance = true
+                openCfg.activates = false
+                openCfg.arguments = ["--wait-for-pid", currentPID]
+                NSWorkspace.shared.openApplication(at: appURL, configuration: openCfg) { launched, err in
+                    if let err {
+                        Log.error("updater: openApplication relaunch error: \(err.localizedDescription)")
+                    } else if let launched {
+                        Log.info("updater: relaunched VSplit \(stagedVer) (pid=\(launched.processIdentifier))")
+                    }
+                }
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            Log.info("updater: swapped to VSplit \(stagedVer) and dispatched relaunch; exiting old process")
             return .success(())
         } catch {
+            Log.error("updater: install failed: \(error.localizedDescription)")
             return .failure(error)
         }
     }

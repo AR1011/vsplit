@@ -420,10 +420,12 @@ runTest("Clamshell-to-lid-open avoids overlapping built-in display at (0,0)") {
     }
 }
 
-runTest("Mission Control Dock window classifier rejects transparent and tiny windows") {
+runTest("Mission Control Dock window classifier rejects transparent, tiny, and normal full-screen Dock windows") {
     check(!WindowGather.isMissionControlDockWindow(owner: "Dock", name: "", layer: 20, alpha: 0.0, bounds: CGRect(x: 0, y: -1, width: 1, height: 1)), "rejects transparent 1x1 Dock window at y=-1")
     check(!WindowGather.isMissionControlDockWindow(owner: "Dock", name: "", layer: 20, alpha: 0.0, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)), "rejects transparent full-screen Dock window")
     check(!WindowGather.isMissionControlDockWindow(owner: "Dock", name: "", layer: 20, alpha: 1.0, bounds: CGRect(x: 0, y: 1360, width: 1400, height: 80)), "rejects normal bottom Dock bar")
+    check(!WindowGather.isMissionControlDockWindow(owner: "Dock", name: "Dock", layer: 20, alpha: 1.0, bounds: CGRect(x: 0, y: 0, width: 1704, height: 1440)), "rejects normal full-display Dock host window named 'Dock'")
+    check(!WindowGather.isMissionControlDockWindow(owner: "Dock", name: "", layer: 20, alpha: 1.0, bounds: CGRect(x: 0, y: 0, width: 1704, height: 1440)), "rejects unnamed layer-20 window at y=0")
     check(WindowGather.isMissionControlDockWindow(owner: "Dock", name: "", layer: 18, alpha: 1.0, bounds: CGRect(x: 0, y: -1, width: 2560, height: 1440)), "accepts visible Mission Control backdrop at y=-1")
     check(WindowGather.isMissionControlDockWindow(owner: "Dock", name: "Mission Control", layer: 20, alpha: 1.0, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)), "accepts named Mission Control window")
     check(!WindowGather.isMissionControlDockWindow(owner: "Finder", name: "Mission Control", layer: 0, alpha: 1.0, bounds: CGRect(x: 0, y: 0, width: 1200, height: 800)), "rejects non-Dock window")

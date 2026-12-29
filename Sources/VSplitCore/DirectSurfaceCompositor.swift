@@ -72,7 +72,8 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
     private var oldestPendingCaptureSec: Double = 0
     private var dirtyPaneMask: UInt64 = 0
     private var presentedPaneMask: UInt64 = 0
-    private var lastCommitSec: Double = 0
+    private var lastPaneCommitSec: Double = 0
+    private var lastCursorCommitSec: Double = 0
     private var pacedRetryScheduled = false
     private var transientVSync = false
     private var displaySyncEnabled: Bool
@@ -500,22 +501,42 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             guard hasWork else { return .none }
 
             if enforcePacing {
-                // Coalesce commits to <= display refresh rate so high-polling mice (240-1000 Hz) and multi-pane
-                // SCK bursts never flood CARenderServer with back-to-back Mach IPC, while keeping the hardware cursor
-                // at native refresh rate even when SCK capture is paced during Mission Control.
-                let minInterval = 0.94 / refreshRate
-                let elapsed = max(0, now - lastCommitSec)
-                if elapsed < minInterval {
-                    if !pacedRetryScheduled {
-                        pacedRetryScheduled = true
-                        return .delay(minInterval - elapsed)
+                // Decouple pane-frame commits from cursor-only commits:
+                // - Real pane frames are already hardware-paced by ScreenCaptureKit; use a short 0.30/Hz batch window
+                //   against `lastPaneCommitSec` so multi-pane bursts coalesce cleanly while cursor movement NEVER
+                //   delays or drops incoming pane frames (`coalesced`).
+                // - Cursor-only moves coalesce at <= display refresh rate against `lastCursorCommitSec` so high-polling
+                //   mice (240-1000 Hz) never flood CARenderServer.
+                if dirtyPaneMask != 0 {
+                    let minPaneInterval = 0.30 / refreshRate
+                    let elapsed = max(0, now - lastPaneCommitSec)
+                    if elapsed < minPaneInterval {
+                        if !pacedRetryScheduled {
+                            pacedRetryScheduled = true
+                            return .delay(minPaneInterval - elapsed)
+                        }
+                        return .none
                     }
-                    return .none
+                } else {
+                    let minCursorInterval = 0.90 / refreshRate
+                    let elapsed = max(0, now - lastCursorCommitSec)
+                    if elapsed < minCursorInterval {
+                        if !pacedRetryScheduled {
+                            pacedRetryScheduled = true
+                            return .delay(minCursorInterval - elapsed)
+                        }
+                        return .none
+                    }
                 }
             }
 
             pacedRetryScheduled = false
-            lastCommitSec = now
+            if dirtyPaneMask != 0 {
+                lastPaneCommitSec = now
+            }
+            if cursorImageDirty || cursorPosDirty {
+                lastCursorCommitSec = now
+            }
             let mask = dirtyPaneMask
             dirtyPaneMask = 0
             var snapBuffers = [CVPixelBuffer?](repeating: nil, count: pendingBuffers.count)
@@ -560,43 +581,45 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
         case .commit(let mask, let buffers, let capSec, let imgDirty, let img, let posDirty, let proj, let bounds, _):
             let commitStartSec = CACurrentMediaTime()
             var presentedMaskUpdate: UInt64 = 0
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
+            autoreleasepool {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
 
-            if mask != 0 {
-                for i in 0..<buffers.count where i < 64 && (mask & (UInt64(1) << UInt64(i))) != 0 {
-                    if let pb = buffers[i], let surfRef = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
-                        let sid = IOSurfaceGetID(surfRef)
-                        if sid == 0 || sid != lastCommittedSurfaceIDs[i] {
-                            paneLayers[i].contents = surfRef
-                            lastCommittedSurfaceIDs[i] = sid
+                if mask != 0 {
+                    for i in 0..<buffers.count where i < 64 && (mask & (UInt64(1) << UInt64(i))) != 0 {
+                        if let pb = buffers[i], let surfRef = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+                            let sid = IOSurfaceGetID(surfRef)
+                            if sid == 0 || sid != lastCommittedSurfaceIDs[i] {
+                                paneLayers[i].contents = surfRef
+                                lastCommittedSurfaceIDs[i] = sid
+                            }
+                            presentedMaskUpdate |= (UInt64(1) << UInt64(i))
                         }
-                        presentedMaskUpdate |= (UInt64(1) << UInt64(i))
                     }
                 }
-            }
 
-            if imgDirty {
-                cursorLayer.contents = img
-            }
-            if posDirty {
-                if proj.visible, bounds.width > 0, bounds.height > 0, canvasSizePx.width > 0, canvasSizePx.height > 0 {
-                    let scaleX = bounds.width / canvasSizePx.width
-                    let scaleY = bounds.height / canvasSizePx.height
-                    let r = proj.canvasRectPx
-                    let w = max(1, r.width * scaleX)
-                    let h = max(1, r.height * scaleY)
-                    let x = r.minX * scaleX
-                    let y = bounds.height - r.maxY * scaleY
-                    cursorLayer.frame = CGRect(x: x, y: y, width: w, height: h)
-                    cursorLayer.isHidden = false
-                } else {
-                    cursorLayer.isHidden = true
+                if imgDirty {
+                    cursorLayer.contents = img
                 }
-            }
+                if posDirty {
+                    if proj.visible, bounds.width > 0, bounds.height > 0, canvasSizePx.width > 0, canvasSizePx.height > 0 {
+                        let scaleX = bounds.width / canvasSizePx.width
+                        let scaleY = bounds.height / canvasSizePx.height
+                        let r = proj.canvasRectPx
+                        let w = max(1, r.width * scaleX)
+                        let h = max(1, r.height * scaleY)
+                        let x = r.minX * scaleX
+                        let y = bounds.height - r.maxY * scaleY
+                        cursorLayer.frame = CGRect(x: x, y: y, width: w, height: h)
+                        cursorLayer.isHidden = false
+                    } else {
+                        cursorLayer.isHidden = true
+                    }
+                }
 
-            CATransaction.commit()
-            CATransaction.flush()
+                CATransaction.commit()
+                CATransaction.flush()
+            }
 
             let commitDoneSec = CACurrentMediaTime()
             let commitDurationMs = max(0, (commitDoneSec - commitStartSec) * 1000.0)

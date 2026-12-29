@@ -639,8 +639,9 @@ public enum WindowGather {
     }
 
     /// Pure classifier for Mission Control / App Exposé Dock overlay windows.
-    /// Requires non-zero visibility alpha and substantial dimensions so transparent 1x1 or hidden Dock windows
-    /// never cause persistent false positives.
+    /// Explicitly rejects macOS's normal `"Dock"` window (which sits at layer 20 covering the entire display on
+    /// macOS 15/26/27) and requires non-zero visibility alpha + substantial dimensions so transparent/normal Dock
+    /// windows never cause persistent false positives.
     public static func isMissionControlDockWindow(
         owner: String,
         name: String,
@@ -654,9 +655,14 @@ public enum WindowGather {
         if name == "Mission Control" || name == "Spaces" {
             return true
         }
+        // macOS's regular Dock host window is named "Dock" (layer 20, full display bounds); never treat it as Mission Control.
+        guard name.isEmpty else {
+            return false
+        }
         if layer >= 17 && layer <= 25 {
             if abs(bounds.origin.y + 1.0) < 0.5 { return true }
-            if bounds.width >= 500 && bounds.height >= 300 { return true }
+            // Unnamed full-screen backdrop on non-Dock layers (e.g. layer 18/19) during Mission Control transitions.
+            if layer != 20 && bounds.width >= 500 && bounds.height >= 300 { return true }
         }
         return false
     }
