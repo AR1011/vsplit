@@ -88,7 +88,7 @@ public final class CursorGuard {
         }
     }
 
-    public func start(physicalID: CGDirectDisplayID, virtualIDs: [CGDirectDisplayID]) {
+    public func start(physicalID: CGDirectDisplayID, virtualIDs: [CGDirectDisplayID], externalDriver: Bool = false) {
         stop()
         self.physicalID = physicalID
         self.virtualIDs = virtualIDs
@@ -98,6 +98,8 @@ public final class CursorGuard {
 
         // Immediately rescue cursor if it is currently on the physical monitor when split turns on.
         rescueIfOnPhysical(initialActivation: true)
+
+        guard !externalDriver else { return }
 
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
@@ -114,7 +116,7 @@ public final class CursorGuard {
             let loc = NSEvent.mouseLocation
             if abs(loc.x - self.lastCheckedCocoa.x) > 0.5 || abs(loc.y - self.lastCheckedCocoa.y) > 0.5 {
                 self.lastCheckedCocoa = loc
-                self.checkPointer()
+                self.checkPointer(cocoaLocation: loc)
             }
         }
         RunLoop.main.add(t, forMode: .common)
@@ -177,16 +179,20 @@ public final class CursorGuard {
         }
     }
 
-    private func checkPointer() {
-        guard enabled, physicalID != 0, !cachedVirtualBounds.isEmpty else { return }
+    /// Checks an already-sampled Cocoa pointer location against the parked physical display.
+    /// Returns the warped CoreGraphics coordinate if a warp occurred, or `nil` otherwise.
+    @discardableResult
+    public func checkPointer(cocoaLocation: NSPoint) -> CGPoint? {
+        guard enabled, physicalID != 0, !cachedVirtualBounds.isEmpty else { return nil }
         // Hold Ctrl+Opt+Shift as an emergency bypass if a user ever wants to reach the parked monitor.
         let mods = NSEvent.modifierFlags.intersection([.control, .option, .shift])
-        if mods == [.control, .option, .shift] { return }
+        if mods == [.control, .option, .shift] { return nil }
 
-        let pos = currentCGMouseLocation()
+        let h = cachedPrimaryHeight > 0 ? cachedPrimaryHeight : CGDisplayBounds(CGMainDisplayID()).height
+        let pos = CGPoint(x: cocoaLocation.x, y: h - cocoaLocation.y)
         if isInsidePhysical(pos) {
             let now = nowNs()
-            guard now &- lastWarpNs > 5_000_000 else { return }
+            guard now &- lastWarpNs > 5_000_000 else { return nil }
             if let target = CursorMapper.redirectPoint(
                 cursorInPhysical: pos,
                 physicalBounds: cachedPhysicalBounds,
@@ -195,10 +201,16 @@ public final class CursorGuard {
                 lastValidPoint: lastValidCGPoint
             ) {
                 warp(to: target)
+                return target
             }
         } else {
             lastValidCGPoint = pos
         }
+        return nil
+    }
+
+    private func checkPointer() {
+        checkPointer(cocoaLocation: NSEvent.mouseLocation)
     }
 
     private func isInsidePhysical(_ p: CGPoint) -> Bool {

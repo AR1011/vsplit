@@ -193,9 +193,20 @@ public struct SettingsRootView: View {
                     get: { manager.config.lowLatencyCursor },
                     set: { val in manager.updateConfig { $0.lowLatencyCursor = val } }
                 )) {
-                    Text("Zero-latency Metal cursor")
-                    Text("Composites the pointer directly in Metal instead of capturing it through ScreenCaptureKit.")
+                    Text("Zero-latency cursor")
+                    Text("Draws the pointer directly on the canvas instead of baking it into ScreenCaptureKit frames.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+
+                if manager.config.lowLatencyCursor {
+                    Toggle(isOn: Binding(
+                        get: { manager.config.decoupledCursorLayer },
+                        set: { val in manager.updateConfig { $0.decoupledCursorLayer = val } }
+                    )) {
+                        Text("Hardware cursor layer (zero idle GPU redraws)")
+                        Text("Moves the pointer in an independent Core Animation layer so moving the mouse on a static desktop uses 0% GPU.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
                 }
 
                 Picker("Virtual display refresh rate", selection: Binding(

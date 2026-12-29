@@ -349,7 +349,28 @@ public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             let idx = paneIndex
             DispatchQueue.main.async { firstCb(idx) }
         }
-        cb(paneIndex, pixelBuffer, CACurrentMediaTime())
+        // Prefer SCStreamFrameInfo.displayTime (true source display timestamp in Mach ticks -> CACurrentMediaTime)
+        // when valid and within a sane 1s window of arrival time so latency stats reflect real capture + GPU + scanout delay.
+        let arrivalSec = CACurrentMediaTime()
+        var frameSec = arrivalSec
+        if let displayTicks = (info[.displayTime] as? NSNumber)?.uint64Value, displayTicks > 0 {
+            let displaySec = Self.machTicksToSeconds(displayTicks)
+            if displaySec > 0 && displaySec <= arrivalSec && (arrivalSec - displaySec) < 1.0 {
+                frameSec = displaySec
+            }
+        }
+        cb(paneIndex, pixelBuffer, frameSec)
+    }
+
+    private static let machTimebaseScale: Double = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        guard info.denom != 0 else { return 1e-9 }
+        return Double(info.numer) / Double(info.denom) * 1e-9
+    }()
+
+    private static func machTicksToSeconds(_ ticks: UInt64) -> Double {
+        Double(ticks) * machTimebaseScale
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {

@@ -76,9 +76,12 @@ public struct VSplitConfig: Codable, Equatable, Sendable {
     public var displaySyncEnabled: Bool = false
     /// Capture and composite in 10-bit wide color (ARGB2101010) instead of 8-bit BGRA.
     public var tenBitColor: Bool = false
-    /// Composite the mouse pointer directly in Metal at live pointer coordinates instead of baking it into
+    /// Composite the mouse pointer directly on the canvas at live pointer coordinates instead of baking it into
     /// ScreenCaptureKit frames — cuts perceived mouse latency and prevents idle cursor moves from waking capture.
     public var lowLatencyCursor: Bool = true
+    /// Render the low-latency cursor in an independent CALayer sublayer so moving the mouse on a static desktop
+    /// performs zero Metal redraws. Turn off to composite the cursor inside the Metal render pass instead.
+    public var decoupledCursorLayer: Bool = true
     /// Cap capture & Metal drawable pixels to the physical monitor's true native panel pixels on scaled HiDPI modes
     /// (saves ~55% GPU & ScreenCaptureKit memory bandwidth on scaled 49" monitors).
     public var matchNativePanelPixels: Bool = true
@@ -109,6 +112,7 @@ public struct VSplitConfig: Codable, Equatable, Sendable {
         displaySyncEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .displaySyncEnabled)) ?? d.displaySyncEnabled
         tenBitColor = (try? c.decodeIfPresent(Bool.self, forKey: .tenBitColor)) ?? d.tenBitColor
         lowLatencyCursor = (try? c.decodeIfPresent(Bool.self, forKey: .lowLatencyCursor)) ?? d.lowLatencyCursor
+        decoupledCursorLayer = (try? c.decodeIfPresent(Bool.self, forKey: .decoupledCursorLayer)) ?? d.decoupledCursorLayer
         matchNativePanelPixels = (try? c.decodeIfPresent(Bool.self, forKey: .matchNativePanelPixels)) ?? d.matchNativePanelPixels
         virtualRefreshCap = (try? c.decodeIfPresent(VirtualRefreshCap.self, forKey: .virtualRefreshCap)) ?? d.virtualRefreshCap
         directColorScanout = (try? c.decodeIfPresent(Bool.self, forKey: .directColorScanout)) ?? d.directColorScanout

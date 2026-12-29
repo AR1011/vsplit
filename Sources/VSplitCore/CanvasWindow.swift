@@ -67,6 +67,21 @@ public final class CanvasWindow: NSPanel {
         }
     }
 
+    /// Updates the independent CALayer cursor image (zero Metal redraw).
+    public func updateCursorShape(_ snapshot: CursorShapeSnapshot) {
+        canvasView.updateCursorShape(snapshot)
+    }
+
+    /// Updates the independent CALayer cursor position in canvas pixel coordinates (zero Metal redraw).
+    public func updateCursorPosition(_ projected: CursorCanvasProjector.ProjectedCursor, canvasSizePx: CGSize) {
+        canvasView.updateCursorPosition(projected, canvasSizePx: canvasSizePx)
+    }
+
+    /// Hides and detaches the independent CALayer cursor (e.g., when switching to Metal cursor or pausing).
+    public func clearCursorLayer() {
+        canvasView.clearCursorLayer()
+    }
+
     /// Re-anchors the canvas window using live CoreGraphics display bounds (never stale NSScreen.screens).
     public func syncToPhysicalScreen() {
         let targetFrame = Self.liveCocoaFrame(for: physicalDisplayID)
@@ -101,7 +116,10 @@ public final class CanvasWindow: NSPanel {
 
 private final class CanvasHostView: NSView {
     private let metalLayer: CAMetalLayer
+    private var cursorLayer: CALayer?
     private var liveScale: CGFloat?
+    private var lastCursorProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
+    private var lastCanvasSizePx: CGSize = .zero
 
     init(frame: NSRect, metalLayer: CAMetalLayer) {
         self.metalLayer = metalLayer
@@ -118,12 +136,76 @@ private final class CanvasHostView: NSView {
         metalLayer
     }
 
+    private func ensureCursorLayer() -> CALayer {
+        if let existing = cursorLayer { return existing }
+        let cl = CALayer()
+        cl.contentsGravity = .resize
+        cl.isHidden = true
+        cl.zPosition = 1000
+        cl.actions = [
+            "position": NSNull(),
+            "bounds": NSNull(),
+            "frame": NSNull(),
+            "contents": NSNull(),
+            "hidden": NSNull(),
+            "contentsScale": NSNull(),
+        ]
+        cl.contentsScale = liveScale ?? window?.backingScaleFactor ?? 2.0
+        metalLayer.addSublayer(cl)
+        cursorLayer = cl
+        return cl
+    }
+
+    func updateCursorShape(_ snapshot: CursorShapeSnapshot) {
+        let cl = ensureCursorLayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cl.contents = snapshot.cgImage
+        CATransaction.commit()
+    }
+
+    func updateCursorPosition(_ projected: CursorCanvasProjector.ProjectedCursor, canvasSizePx: CGSize) {
+        lastCursorProjected = projected
+        lastCanvasSizePx = canvasSizePx
+        guard projected.visible, canvasSizePx.width > 0, canvasSizePx.height > 0,
+              bounds.width > 0, bounds.height > 0 else {
+            if let cl = cursorLayer, !cl.isHidden {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                cl.isHidden = true
+                CATransaction.commit()
+            }
+            return
+        }
+        let cl = ensureCursorLayer()
+        let scaleX = bounds.width / canvasSizePx.width
+        let scaleY = bounds.height / canvasSizePx.height
+        let r = projected.canvasRectPx
+        let w = max(1, r.width * scaleX)
+        let h = max(1, r.height * scaleY)
+        let x = r.minX * scaleX
+        // CALayer in non-flipped NSView uses bottom-left origin; canvasRectPx uses top-left origin.
+        let y = bounds.height - r.maxY * scaleY
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cl.frame = CGRect(x: x, y: y, width: w, height: h)
+        cl.isHidden = false
+        CATransaction.commit()
+    }
+
+    func clearCursorLayer() {
+        lastCursorProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
+        cursorLayer?.removeFromSuperlayer()
+        cursorLayer = nil
+    }
+
     func updateScale(_ scale: CGFloat) {
         let clamped = max(1, scale)
         liveScale = clamped
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         metalLayer.contentsScale = clamped
+        cursorLayer?.contentsScale = clamped
         CATransaction.commit()
     }
 
@@ -133,6 +215,10 @@ private final class CanvasHostView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         metalLayer.contentsScale = scale
+        cursorLayer?.contentsScale = scale
         CATransaction.commit()
+        if lastCursorProjected.visible {
+            updateCursorPosition(lastCursorProjected, canvasSizePx: lastCanvasSizePx)
+        }
     }
 }

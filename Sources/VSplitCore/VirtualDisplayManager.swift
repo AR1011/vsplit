@@ -175,8 +175,8 @@ public final class VirtualDisplaySet {
     /// displays deallocate immediately during rapid layout switches.
     public func waitUntilReady(minDelay: Double = 0.25, timeout: Double = 4.0, completion: @escaping () -> Void) {
         let start = Date()
-        let expected: [(id: CGDirectDisplayID, w: Int, h: Int)] = displays.map {
-            ($0.displayID, $0.spec.pointWidth, $0.spec.pointHeight)
+        let expected: [(id: CGDirectDisplayID, ptW: Int, ptH: Int, pxW: Int, pxH: Int)] = displays.map {
+            ($0.displayID, $0.spec.pointWidth, $0.spec.pointHeight, $0.spec.pixelWidth, $0.spec.pixelHeight)
         }
         guard !expected.isEmpty else {
             DispatchQueue.main.async(execute: completion)
@@ -192,8 +192,10 @@ public final class VirtualDisplaySet {
                     return false
                 }
                 let b = CGDisplayBounds(item.id)
-                return Int(b.width.rounded()) == item.w
-                    && Int(b.height.rounded()) == item.h
+                let bw = Int(b.width.rounded())
+                let bh = Int(b.height.rounded())
+                // macOS initially attaches HiDPI virtual displays at 1x pixel dimensions until selectBestMode() runs.
+                return (bw == item.ptW && bh == item.ptH) || (bw == item.pxW && bh == item.pxH)
             }
         }
 

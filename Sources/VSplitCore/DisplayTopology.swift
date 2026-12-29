@@ -708,6 +708,37 @@ public enum WindowGather {
         return PhysicalDisplayAudit(strandedApps: stranded, missionControlActive: missionControl)
     }
 
+    /// Fast (<0.2 ms), zero-Accessibility check verifying whether `pid` currently owns any visible window
+    /// overlapping the parked physical display. Avoids firing expensive AX IPC during normal Cmd-Tab/app clicks.
+    public static func hasStrandedWindow(forPID targetPID: pid_t, physicalID: CGDirectDisplayID) -> Bool {
+        let physBounds = CGDisplayBounds(physicalID)
+        guard physBounds.width > 0, physBounds.height > 0 else { return false }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for w in list {
+            guard let pidNum = w[kCGWindowOwnerPID as String] as? NSNumber,
+                  pid_t(pidNum.int32Value) == targetPID else { continue }
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+            guard layer == 0, alpha > 0.01 else { continue }
+            let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+            let name = (w[kCGWindowName as String] as? String) ?? ""
+            guard !ignoredSystemOwners.contains(owner),
+                  let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict) else { continue }
+            if owner == "Finder" && name.isEmpty
+                && abs(rect.width - physBounds.width) < 4
+                && abs(rect.height - physBounds.height) < 4 {
+                continue
+            }
+            if isWindowOnPhysical(rect, physicalBounds: physBounds) {
+                return true
+            }
+        }
+        return false
+    }
+
     private static let migrationQueue = DispatchQueue(label: "dev.vsplit.ax.migrate", qos: .userInitiated)
     private static let migrationLock = NSLock()
     private static var migrationEpoch: UInt64 = 0

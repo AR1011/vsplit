@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 SIGN_ID=${SIGN_ID:--}
-VERSION=${VERSION:-0.2.4}
+VERSION=${VERSION:-0.2.5}
 BUILD=${BUILD:-1}
 BUNDLE_ID=${BUNDLE_ID:-dev.vsplit.app}
 

@@ -99,6 +99,9 @@ private enum CursorSeedBridge {
 public final class CursorOverlayTracker {
     public var onShapeChange: ((CursorShapeSnapshot) -> Void)?
     public var onPositionChange: ((CursorCanvasProjector.ProjectedCursor) -> Void)?
+    /// Optional unified pointer-guard hook invoked once per sampled Cocoa pointer location BEFORE projection.
+    /// Return a warped CoreGraphics point if the guard redirected the pointer off the parked physical display.
+    public var onPointerSample: ((NSPoint) -> CGPoint?)?
 
     private var virtualIDs: [CGDirectDisplayID] = []
     private var paneRectsPx: [CGRect] = []
@@ -111,6 +114,8 @@ public final class CursorOverlayTracker {
     private var lastShapeHash: Int?
     private var lastSystemVisible: Bool = true
     private var lastMouseCocoa: NSPoint = NSPoint(x: -1e9, y: -1e9)
+    private var lastMovementSec: Double = 0
+    private var isIdlePolling = false
     private var pollTickCount: UInt64 = 0
     private var lastProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
 
@@ -143,20 +148,48 @@ public final class CursorOverlayTracker {
         self.lastShapeHash = nil
         self.lastSystemVisible = true
         self.lastMouseCocoa = NSPoint(x: -1e9, y: -1e9)
+        self.lastMovementSec = CACurrentMediaTime()
+        self.isIdlePolling = false
         self.pollTickCount = 0
         refreshBounds()
         pollCursorShape(force: true)
         emitCurrentPosition(force: true)
 
-        // Attach to `.common` run-loop mode at 60 Hz so live pointer tracking continues seamlessly even when
-        // Mission Control, Dock, Spotlight, or modal menus suppress `NSEvent` global monitors (zero GPU work when idle).
-        let shapeStride: UInt64 = (CursorSeedBridge.currentSeed != nil) ? 2 : 6
-        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        installPollTimer(idle: false)
+
+        let mask: NSEvent.EventTypeMask = [
+            .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp
+        ]
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+            self?.handleLiveMouseEvent()
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.handleLiveMouseEvent()
+            return event
+        }
+    }
+
+    private func installPollTimer(idle: Bool) {
+        shapeTimer?.invalidate()
+        isIdlePolling = idle
+        // 60 Hz during active pointer movement (catches Mission Control / menu tracking where NSEvent monitors pause),
+        // dropping automatically to 10 Hz after 0.5s of pointer stillness to cut idle main-runloop wakeups by 6x.
+        let interval: TimeInterval = idle ? 0.1 : (1.0 / 60.0)
+        let shapeStride: UInt64 = idle ? 1 : ((CursorSeedBridge.currentSeed != nil) ? 2 : 6)
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.pollTickCount &+= 1
             let loc = NSEvent.mouseLocation
-            if abs(loc.x - self.lastMouseCocoa.x) > 0.1 || abs(loc.y - self.lastMouseCocoa.y) > 0.1 {
-                self.emitCurrentPosition(force: false)
+            let moved = abs(loc.x - self.lastMouseCocoa.x) > 0.1 || abs(loc.y - self.lastMouseCocoa.y) > 0.1
+            if moved {
+                self.lastMovementSec = CACurrentMediaTime()
+                if self.isIdlePolling {
+                    self.installPollTimer(idle: false)
+                }
+                self.emitCurrentPosition(force: false, explicitCocoa: loc)
+            } else if !self.isIdlePolling && (CACurrentMediaTime() - self.lastMovementSec) > 0.5 {
+                self.installPollTimer(idle: true)
             }
             if self.pollTickCount % shapeStride == 0 {
                 self.pollCursorShape(force: false)
@@ -164,18 +197,14 @@ public final class CursorOverlayTracker {
         }
         RunLoop.main.add(t, forMode: .common)
         shapeTimer = t
+    }
 
-        let mask: NSEvent.EventTypeMask = [
-            .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
-            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp
-        ]
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
-            self?.emitCurrentPosition(force: false)
+    private func handleLiveMouseEvent() {
+        lastMovementSec = CACurrentMediaTime()
+        if isIdlePolling {
+            installPollTimer(idle: false)
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            self?.emitCurrentPosition(force: false)
-            return event
-        }
+        emitCurrentPosition(force: false)
     }
 
     public func stop() {
@@ -269,10 +298,14 @@ public final class CursorOverlayTracker {
         emitCurrentPosition(force: true)
     }
 
-    private func emitCurrentPosition(force: Bool) {
+    private func emitCurrentPosition(force: Bool, explicitCocoa: NSPoint? = nil) {
         guard !cachedVirtualBounds.isEmpty else { return }
-        let cocoa = NSEvent.mouseLocation
+        let cocoa = explicitCocoa ?? NSEvent.mouseLocation
         lastMouseCocoa = cocoa
+        if let warped = onPointerSample?(cocoa) {
+            emitProjected(cgPoint: warped, force: true)
+            return
+        }
         let h = cachedPrimaryHeight > 0 ? cachedPrimaryHeight : CGDisplayBounds(CGMainDisplayID()).height
         let cgPoint = CGPoint(x: cocoa.x, y: h - cocoa.y)
         emitProjected(cgPoint: cgPoint, force: force)

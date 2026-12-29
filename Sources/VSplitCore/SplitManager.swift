@@ -145,6 +145,7 @@ public final class SplitManager: ObservableObject {
     private var missionControlHoldUntil: Date = .distantPast
     private var lastMissionControlActive = false
     private var lastStallRecoveryAt: Date = .distantPast
+    private var activeActivityToken: NSObjectProtocol?
     private var isShutDown = false
 
     /// Offline preview-only initializer for SwiftUI previews and README screenshot generation.
@@ -173,6 +174,9 @@ public final class SplitManager: ObservableObject {
         self.cursorGuard.enabled = config.cursorGuardEnabled
         self.cursorGuard.onWarp = { [weak self] warpedPoint in
             self?.cursorOverlay.refreshPosition(explicitCGPoint: warpedPoint)
+        }
+        self.cursorOverlay.onPointerSample = { [weak self] cocoa in
+            self?.cursorGuard.checkPointer(cocoaLocation: cocoa)
         }
         refreshDisplays()
         registerSystemObservers()
@@ -598,9 +602,6 @@ public final class SplitManager: ObservableObject {
         config.save()
 
         cursorGuard.enabled = config.cursorGuardEnabled
-        if old.displaySyncEnabled != config.displaySyncEnabled {
-            compositor?.setDisplaySyncEnabled(config.displaySyncEnabled)
-        }
         if old.showSeamDivider != config.showSeamDivider {
             compositor?.setShowSeamDivider(config.showSeamDivider)
         }
@@ -613,9 +614,12 @@ public final class SplitManager: ObservableObject {
            case .active(let info) = state, !isSystemPaused {
             // Rebuilding virtual displays ensures native pixel cap, refresh cap, and wide-gamut Display P3 primaries update cleanly.
             activate(display: info.physical, layout: info.layout, saveProfile: false, force: true)
-        } else if (old.lowLatencyCursor != config.lowLatencyCursor
+        } else if (old.displaySyncEnabled != config.displaySyncEnabled
+            || old.lowLatencyCursor != config.lowLatencyCursor
+            || old.decoupledCursorLayer != config.decoupledCursorLayer
             || old.directColorScanout != config.directColorScanout),
            case .active(let info) = state, !isSystemPaused {
+            // Rebuilding the compositor gives CAMetalLayer a clean switch between CAMetalDisplayLink and immediate present.
             _ = restartPipelineForActiveSession(info)
         }
     }
@@ -772,7 +776,11 @@ public final class SplitManager: ObservableObject {
             config.save()
         }
 
-        cursorGuard.start(physicalID: display.displayID, virtualIDs: info.virtualDisplayIDs)
+        cursorGuard.start(
+            physicalID: display.displayID,
+            virtualIDs: info.virtualDisplayIDs,
+            externalDriver: config.lowLatencyCursor
+        )
         startActiveMonitorTimer(gen: gen)
 
         if config.gatherWindowsOnActivate && Permissions.hasAccessibility {
@@ -825,6 +833,20 @@ public final class SplitManager: ObservableObject {
         cursorGuard.refreshBounds()
         cursorOverlay.refreshBounds()
         cursorGuard.rescueIfOnPhysical(initialActivation: false)
+    }
+
+    private func updateCompositorActivityToken(active: Bool) {
+        if active {
+            if activeActivityToken == nil {
+                activeActivityToken = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                    reason: "VSplit active virtual display compositor"
+                )
+            }
+        } else if let token = activeActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activeActivityToken = nil
+        }
     }
 
     private func startCaptureAndCanvas(
@@ -926,16 +948,31 @@ public final class SplitManager: ObservableObject {
         firstFrameWatchdog = watchdog
         DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: watchdog)
 
-        // Start zero-latency Metal cursor tracker when enabled (captures run with showsCursor = false).
+        // Start unified low-latency cursor tracker when enabled (captures run with showsCursor = false).
+        // When `decoupledCursorLayer` is enabled, pointer updates move an independent CALayer sublayer with
+        // ZERO Metal redraws on static desktops; otherwise the pointer blends inside the Metal render pass.
         if config.lowLatencyCursor {
-            cursorOverlay.onShapeChange = { [weak comp] snap in
-                comp?.updateCursorShape(snap)
-            }
-            cursorOverlay.onPositionChange = { [weak comp] proj in
-                comp?.updateCursorPosition(proj)
+            let canvasSize = CGSize(width: canvasW, height: canvasH)
+            if config.decoupledCursorLayer {
+                comp.clearMetalCursor()
+                cursorOverlay.onShapeChange = { [weak window] snap in
+                    window?.updateCursorShape(snap)
+                }
+                cursorOverlay.onPositionChange = { [weak window] proj in
+                    window?.updateCursorPosition(proj, canvasSizePx: canvasSize)
+                }
+            } else {
+                window.clearCursorLayer()
+                cursorOverlay.onShapeChange = { [weak comp] snap in
+                    comp?.updateCursorShape(snap)
+                }
+                cursorOverlay.onPositionChange = { [weak comp] proj in
+                    comp?.updateCursorPosition(proj)
+                }
             }
             cursorOverlay.start(virtualIDs: info.virtualDisplayIDs, paneRectsPx: info.panes.map(\.canvasRectPx))
         } else {
+            window.clearCursorLayer()
             cursorOverlay.stop()
         }
 
@@ -954,6 +991,7 @@ public final class SplitManager: ObservableObject {
             streams.append(cap)
         }
         self.captures = streams
+        updateCompositorActivityToken(active: true)
         return true
     }
 
@@ -1110,6 +1148,7 @@ public final class SplitManager: ObservableObject {
     }
 
     private func stopCaptureAndCanvas() {
+        updateCompositorActivityToken(active: false)
         pipelineToken &+= 1
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = nil
@@ -1156,7 +1195,11 @@ public final class SplitManager: ObservableObject {
             state = .error("Failed to restart split rendering on \(info.physical.name). Physical display restored.")
             return false
         }
-        cursorGuard.start(physicalID: info.physical.displayID, virtualIDs: info.virtualDisplayIDs)
+        cursorGuard.start(
+            physicalID: info.physical.displayID,
+            virtualIDs: info.virtualDisplayIDs,
+            externalDriver: config.lowLatencyCursor
+        )
         startActiveMonitorTimer(gen: gen)
         return true
     }
@@ -1303,17 +1346,30 @@ public final class SplitManager: ObservableObject {
     private func rescueActivatedOrLaunchedApp(pid: pid_t) {
         guard !isSystemPaused, !lastMissionControlActive, case .active(let info) = state else { return }
         guard pid != ProcessInfo.processInfo.processIdentifier else { return }
+        let expectedGen = generation
+        let expectedPipeTok = pipelineToken
+        let physicalID = info.physical.displayID
         if config.gatherWindowsOnActivate && Permissions.hasAccessibility {
-            let paneIdx = preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs)
-            WindowGather.migrateWindowsAsync(
-                fromPhysical: info.physical.displayID,
-                into: virtualDisplays.displays,
-                onlyPIDs: [pid],
-                preferredPaneIndex: paneIdx
-            )
+            // Fast (<0.2 ms) zero-AX off-main pre-check: avoid firing Accessibility IPC on normal app switches
+            // when the activated app has zero windows overlapping the parked physical display.
+            auditQueue.async { [weak self] in
+                guard WindowGather.hasStrandedWindow(forPID: pid, physicalID: physicalID) else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == expectedGen, self.pipelineToken == expectedPipeTok,
+                          !self.isSystemPaused, !self.lastMissionControlActive,
+                          case .active(let curInfo) = self.state else { return }
+                    let paneIdx = self.preferredPaneIndexUnderCursor(virtualIDs: curInfo.virtualDisplayIDs)
+                    WindowGather.migrateWindowsAsync(
+                        fromPhysical: curInfo.physical.displayID,
+                        into: self.virtualDisplays.displays,
+                        onlyPIDs: [pid],
+                        preferredPaneIndex: paneIdx
+                    )
+                }
+            }
         } else {
             // Route through the coalesced off-main audit queue instead of blocking @MainActor on WindowServer IPC.
-            runActiveMonitorTick(expectedGen: generation, expectedPipeTok: pipelineToken)
+            runActiveMonitorTick(expectedGen: expectedGen, expectedPipeTok: expectedPipeTok)
         }
     }
 

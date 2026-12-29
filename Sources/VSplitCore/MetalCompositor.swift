@@ -82,6 +82,103 @@ public final class MetalCompositor {
     private let renderQueue = DispatchQueue(label: "dev.vsplit.metal.render", qos: .userInteractive)
     private let lock = NSLock()
 
+    /// Dedicated high-priority RunLoop driver for macOS 14+ `CAMetalDisplayLink` when VSync / Mission Control pacing is active.
+    private final class DisplayLinkDriver: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendable {
+        private let stateLock = NSLock()
+        private let link: CAMetalDisplayLink
+        private let onUpdate: (CAMetalDisplayLink, CAMetalDisplayLink.Update) -> Void
+        private var runLoop: CFRunLoop?
+        private var thread: Thread?
+        private var stopped = false
+
+        init(layer: CAMetalLayer, refreshRate: Double, onUpdate: @escaping (CAMetalDisplayLink, CAMetalDisplayLink.Update) -> Void) {
+            self.link = CAMetalDisplayLink(metalLayer: layer)
+            self.onUpdate = onUpdate
+            super.init()
+            self.link.delegate = self
+            self.link.preferredFrameLatency = 1
+            let hz = Float(max(30.0, min(240.0, refreshRate)))
+            self.link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: hz, preferred: hz)
+            self.link.isPaused = true
+
+            let startedSem = DispatchSemaphore(value: 0)
+            let t = Thread { [weak self] in
+                guard let self else {
+                    startedSem.signal()
+                    return
+                }
+                let rl = RunLoop.current
+                let cfRL = rl.getCFRunLoop()
+                let keepAlive = Port()
+                rl.add(keepAlive, forMode: .default)
+                self.link.add(to: rl, forMode: .default)
+                self.stateLock.lock()
+                self.runLoop = cfRL
+                let alreadyStopped = self.stopped
+                self.stateLock.unlock()
+                startedSem.signal()
+                if !alreadyStopped {
+                    CFRunLoopRun()
+                }
+                self.link.invalidate()
+                rl.remove(keepAlive, forMode: .default)
+            }
+            t.name = "dev.vsplit.displaylink"
+            t.qualityOfService = .userInteractive
+            self.thread = t
+            t.start()
+            startedSem.wait()
+        }
+
+        func setPaused(_ paused: Bool) {
+            stateLock.lock()
+            let dead = stopped
+            stateLock.unlock()
+            guard !dead else { return }
+            if link.isPaused != paused {
+                link.isPaused = paused
+            }
+        }
+
+        func setFrameRateRange(maxHz: Double) {
+            stateLock.lock()
+            let dead = stopped
+            stateLock.unlock()
+            guard !dead else { return }
+            let hz = Float(max(30.0, min(240.0, maxHz)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: hz, preferred: hz)
+        }
+
+        func stop() {
+            stateLock.lock()
+            if stopped {
+                stateLock.unlock()
+                return
+            }
+            stopped = true
+            let cfRL = runLoop
+            runLoop = nil
+            thread = nil
+            stateLock.unlock()
+            link.isPaused = true
+            if let cfRL {
+                CFRunLoopStop(cfRL)
+            }
+        }
+
+        func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
+            stateLock.lock()
+            let dead = stopped
+            stateLock.unlock()
+            guard !dead else {
+                link.isPaused = true
+                return
+            }
+            onUpdate(link, update)
+        }
+    }
+
+    private var displayLinkDriver: DisplayLinkDriver?
     private var latestBuffers: [CVPixelBuffer?]
     private var oldestPendingCaptureSec: Double = 0
     private var submittedSeq: UInt64 = 0
@@ -203,7 +300,15 @@ public final class MetalCompositor {
         layer.presentsWithTransaction = false
         layer.contentsGravity = .resize
 
-        Log.info("metal: initialized \(Int(canvasSizePx.width))x\(Int(canvasSizePx.height))px panes=\(paneRectsPx.count) seams=\(interiorSeamsPx.count) fmt=\(tenBit ? "bgr10a2" : "bgra8") vsync=\(displaySyncEnabled) directIOSurface=true")
+        Log.info("metal: initialized \(Int(canvasSizePx.width))x\(Int(canvasSizePx.height))px panes=\(paneRectsPx.count) seams=\(interiorSeamsPx.count) fmt=\(tenBit ? "bgr10a2" : "bgra8") vsync=\(displaySyncEnabled) displayLink=\(displaySyncEnabled) directIOSurface=true")
+        // QuartzCore forbids calling `layer.nextDrawable()` once a `CAMetalDisplayLink` has been bound to a
+        // `CAMetalLayer`. Only attach `CAMetalDisplayLink` when VSync mode is enabled; switching VSync live
+        // recreates the compositor with a fresh layer.
+        if displaySyncEnabled {
+            self.displayLinkDriver = DisplayLinkDriver(layer: layer, refreshRate: self.refreshRate) { [weak self] link, update in
+                self?.handleDisplayLinkUpdate(link: link, update: update)
+            }
+        }
         startStatsTimer()
     }
 
@@ -215,6 +320,8 @@ public final class MetalCompositor {
         lock.lock()
         let timer = statsTimer
         statsTimer = nil
+        let driver = displayLinkDriver
+        displayLinkDriver = nil
         stopped = true
         latestBuffers = Array(repeating: nil, count: latestBuffers.count)
         cursorTexture = nil
@@ -231,6 +338,7 @@ public final class MetalCompositor {
         onPipelineStall = nil
         lock.unlock()
 
+        driver?.stop()
         timer?.cancel()
 
         renderQueue.async { [weak self] in
@@ -248,7 +356,38 @@ public final class MetalCompositor {
         let prevEffective = displaySyncEnabled || transientVSync
         displaySyncEnabled = enabled
         let nextEffective = displaySyncEnabled || transientVSync
+        let driver = displayLinkDriver
+        let targetHz = transientVSync ? min(refreshRate, 60.0) : refreshRate
+        let hasPending = !stopped && (submittedSeq != renderedSeq || flashStartSec > 0)
+        var immediateDelay: Double? = nil
+        if !nextEffective && hasPending {
+            immediateDelay = scheduleDelayLocked(cursorOnly: false)
+        }
         lock.unlock()
+        driver?.setFrameRateRange(maxHz: targetHz)
+        driver?.setPaused(!(nextEffective && hasPending))
+        if prevEffective != nextEffective {
+            DispatchQueue.main.async { [weak self] in
+                self?.layer.displaySyncEnabled = nextEffective
+            }
+        }
+        if let immediateDelay {
+            scheduleRender(after: immediateDelay)
+        }
+    }
+
+    /// Temporarily engages VSync pacing during system compositor animations (such as Mission Control)
+    /// so unthrottled non-VSync presents never starve WindowServer or Dock animations.
+    public func setTransientVSync(_ active: Bool) {
+        lock.lock()
+        guard !stopped, transientVSync != active else { lock.unlock(); return }
+        let prevEffective = displaySyncEnabled || transientVSync
+        transientVSync = active
+        let nextEffective = displaySyncEnabled || transientVSync
+        let driver = displayLinkDriver
+        let targetHz = active ? min(refreshRate, 60.0) : refreshRate
+        lock.unlock()
+        driver?.setFrameRateRange(maxHz: targetHz)
         if prevEffective != nextEffective {
             DispatchQueue.main.async { [weak self] in
                 self?.layer.displaySyncEnabled = nextEffective
@@ -256,20 +395,20 @@ public final class MetalCompositor {
         }
     }
 
-    /// Temporarily engages VSync pacing during system compositor animations (such as Mission Control) so
-    /// unthrottled non-VSync presents never starve WindowServer or Dock animations.
-    public func setTransientVSync(_ active: Bool) {
+    /// Clears the Metal-rendered cursor state (e.g., when the decoupled CALayer cursor is active).
+    public func clearMetalCursor() {
         lock.lock()
-        guard !stopped, transientVSync != active else { lock.unlock(); return }
-        let prevEffective = displaySyncEnabled || transientVSync
-        transientVSync = active
-        let nextEffective = displaySyncEnabled || transientVSync
-        lock.unlock()
-        if prevEffective != nextEffective {
-            DispatchQueue.main.async { [weak self] in
-                self?.layer.displaySyncEnabled = nextEffective
-            }
+        guard !stopped else { lock.unlock(); return }
+        let hadCursor = cursorTexture != nil || cursorProjected.visible
+        cursorTexture = nil
+        cursorProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
+        var delay: Double? = nil
+        if hadCursor && latestBuffers.contains(where: { $0 != nil }) {
+            submittedSeq &+= 1
+            delay = scheduleDelayLocked(cursorOnly: false)
         }
+        lock.unlock()
+        if let delay { scheduleRender(after: delay) }
     }
 
     /// Schedules an immediate redraw of the latest pane buffers (e.g. right after exiting Mission Control or switching Spaces).
@@ -412,10 +551,15 @@ public final class MetalCompositor {
         }
     }
 
-    /// Must be called with `lock` held. Always uses fresh `CACurrentMediaTime()` so thread preemption never adds
-    /// negative-elapsed delay, respects in-flight GPU backpressure (1 in-flight during Mission Control blurs, 2 normally),
-    /// and paces draws cleanly without overshooting display refresh.
+    /// Must be called with `lock` held.
+    /// - When a `CAMetalDisplayLink` is attached (VSync mode), unpauses it so all panes coalesce into one
+    ///   hardware-synced render per vblank (returning `nil` so no free-running timer fires).
+    /// - Otherwise schedules on `renderQueue` with in-flight GPU backpressure and 60 fps pacing during `transientVSync`.
     private func scheduleDelayLocked(cursorOnly: Bool) -> Double? {
+        if let driver = displayLinkDriver {
+            driver.setPaused(false)
+            return nil
+        }
         let maxFlight = transientVSync ? 1 : maxInFlightGPU
         guard !renderScheduled, inFlightGPUCount < maxFlight else { return nil }
         renderScheduled = true
@@ -425,8 +569,6 @@ public final class MetalCompositor {
         let targetFactor: Double = (syncPaced || cursorOnly) ? 0.96 : 0.92
         var minInterval = targetFactor / refreshRate
         if transientVSync {
-            // Pace smoothly at 60 fps during Mission Control / Space animations (keeps cursor responsive while
-            // cutting 120-240 Hz GPU contention by 50-75%).
             minInterval = max(minInterval, 1.0 / 60.0)
         }
         if elapsed >= minInterval {
@@ -444,10 +586,16 @@ public final class MetalCompositor {
     }
 
     public func clearToBlack() {
+        lock.lock()
+        let usesDisplayLink = (displayLinkDriver != nil)
+        lock.unlock()
+        // Never call `layer.nextDrawable()` when `CAMetalDisplayLink` is bound (CanvasWindow is already black).
+        guard !usesDisplayLink else { return }
+
         renderQueue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let skip = self.stopped || self.submittedSeq > 0
+            let skip = self.stopped || self.submittedSeq > 0 || self.displayLinkDriver != nil
             self.lock.unlock()
             guard !skip,
                   let drawable = self.layer.nextDrawable(),
@@ -549,9 +697,45 @@ public final class MetalCompositor {
 
     // MARK: - Render Pass
 
+    /// Driven by `CAMetalDisplayLink` when VSync or Mission Control pacing is active.
+    /// Acquires the hardware-paced drawable directly on the display deadline with zero blocking `nextDrawable()` waits,
+    /// coalesces all pane updates within each refresh interval, and auto-pauses when desktops are static.
+    private func handleDisplayLinkUpdate(link: CAMetalDisplayLink, update: CAMetalDisplayLink.Update) {
+        lock.lock()
+        // CAMetalDisplayLink already paces directly to the next scanout deadline; keeping 1 in-flight GPU
+        // submission avoids queuing an extra buffered frame and lowers end-to-end latency.
+        let maxFlight = 1
+        let hasPending = !stopped && (submittedSeq != renderedSeq || flashStartSec > 0)
+        if stopped || displayLinkDriver == nil || !hasPending {
+            link.isPaused = true
+            lock.unlock()
+            return
+        }
+        if inFlightGPUCount >= maxFlight {
+            lock.unlock()
+            return
+        }
+        let now = CACurrentMediaTime()
+        lastRenderStartSec = now
+        consecutiveDrawableTimeouts = 0
+        lock.unlock()
+
+        let drawable = update.drawable
+        renderQueue.sync {
+            self.encodeAndPresent(drawable: drawable, now: now, fromDisplayLink: true)
+        }
+    }
+
     private func renderFrame() {
         let now = CACurrentMediaTime()
         lock.lock()
+        if let driver = displayLinkDriver {
+            renderScheduled = false
+            let hasPending = !stopped && (submittedSeq != renderedSeq || flashStartSec > 0)
+            lock.unlock()
+            driver.setPaused(!hasPending)
+            return
+        }
         let maxFlight = transientVSync ? 1 : maxInFlightGPU
         if stopped || inFlightGPUCount >= maxFlight {
             renderScheduled = false
@@ -602,11 +786,16 @@ public final class MetalCompositor {
         consecutiveDrawableTimeouts = 0
         lock.unlock()
 
+        encodeAndPresent(drawable: drawable, now: now, fromDisplayLink: false)
+    }
+
+    /// Runs strictly on `renderQueue` (shared between immediate-present mode and `CAMetalDisplayLink`).
+    private func encodeAndPresent(drawable: CAMetalDrawable, now: Double, fromDisplayLink: Bool) {
         guard let cmd = commandQueue.makeCommandBuffer() else {
             lock.lock()
             droppedCount += 1
-            let retry = !stopped && (submittedSeq != renderedSeq || flashStartSec > 0)
-            renderScheduled = retry
+            let retry = !stopped && !fromDisplayLink && !renderScheduled && (submittedSeq != renderedSeq || flashStartSec > 0)
+            if retry { renderScheduled = true }
             lock.unlock()
             if retry {
                 renderQueue.asyncAfter(deadline: .now() + 0.006) { [weak self] in self?.renderFrame() }
@@ -628,7 +817,9 @@ public final class MetalCompositor {
         let curTex = cursorTexture
         let curProj = cursorProjected
         let seqSnapshot = submittedSeq
-        renderScheduled = false
+        if !fromDisplayLink {
+            renderScheduled = false
+        }
         lock.unlock()
 
         renderFrameIndex &+= 1
@@ -668,7 +859,7 @@ public final class MetalCompositor {
             if captureSec > 0 && (oldestPendingCaptureSec == 0 || captureSec < oldestPendingCaptureSec) {
                 oldestPendingCaptureSec = captureSec
             }
-            let shouldRetry = !stopped && !renderScheduled && (submittedSeq != renderedSeq || flashStartSec > 0)
+            let shouldRetry = !stopped && !fromDisplayLink && !renderScheduled && (submittedSeq != renderedSeq || flashStartSec > 0)
             if shouldRetry {
                 renderScheduled = true
             }
@@ -776,28 +967,27 @@ public final class MetalCompositor {
 
         drawable.addPresentedHandler { [weak self] presentedDrawable in
             guard let self else { return }
-            let pt = presentedDrawable.presentedTime
+            let rawPT = presentedDrawable.presentedTime
+            // Hardware displays report scanout time (`rawPT > 0`); virtual/non-scanout displays (e.g. simulated
+            // ultrawide or some DisplayLink paths) report `0.0` even when presentation succeeded.
+            let effectivePT = rawPT > 0 ? rawPT : CACurrentMediaTime()
             self.lock.lock()
             var spikeMs: Double = 0
             var newlyPresentedMask: UInt64 = 0
             var presentedCb: ((UInt64) -> Void)?
-            if pt > 0 {
-                self.presentedCount += 1
-                if resolvedPaneMask != 0 && (resolvedPaneMask & ~self.presentedPaneMask) != 0 {
-                    self.presentedPaneMask |= resolvedPaneMask
-                    newlyPresentedMask = self.presentedPaneMask
-                    presentedCb = self.onPanesPresented
+            self.presentedCount += 1
+            if resolvedPaneMask != 0 && (resolvedPaneMask & ~self.presentedPaneMask) != 0 {
+                self.presentedPaneMask |= resolvedPaneMask
+                newlyPresentedMask = self.presentedPaneMask
+                presentedCb = self.onPanesPresented
+            }
+            if captureSec > 0 && effectivePT >= captureSec {
+                let ms = (effectivePT - captureSec) * 1000.0
+                if ms < 500.0 {
+                    self.latenciesMs.append(ms)
+                } else {
+                    spikeMs = ms
                 }
-                if captureSec > 0 && pt >= captureSec {
-                    let ms = (pt - captureSec) * 1000.0
-                    if ms < 500.0 {
-                        self.latenciesMs.append(ms)
-                    } else {
-                        spikeMs = ms
-                    }
-                }
-            } else {
-                self.droppedCount += 1
             }
             self.lock.unlock()
             if let presentedCb {

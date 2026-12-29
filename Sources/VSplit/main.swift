@@ -306,6 +306,7 @@ private enum CLIMode {
             return true
 
         case "--test-split":
+            setbuf(stdout, nil)
             let layoutStr = args.count > 1 ? args[1] : "50/50"
             guard let layout = SplitLayout.parse(layoutStr), layout.isSplit else {
                 fputs("Invalid layout: \(layoutStr)\n", stderr)
@@ -316,6 +317,10 @@ private enum CLIMode {
             var simHiDPI = false
             var animate = false
             var vsync = false
+            var decoupledCursor = true
+            var directScanout = false
+            var cap60Hz = false
+            var cursorTest = false
             var syntheticBench = false
             var i = 2
             while i < args.count {
@@ -340,6 +345,16 @@ private enum CLIMode {
                     animate = true
                 case "--vsync":
                     vsync = true
+                case "--metal-cursor":
+                    decoupledCursor = false
+                case "--layer-cursor":
+                    decoupledCursor = true
+                case "--direct-scanout":
+                    directScanout = true
+                case "--cap-60hz":
+                    cap60Hz = true
+                case "--cursor-test":
+                    cursorTest = true
                 case "--synthetic-benchmark":
                     syntheticBench = true
                 default:
@@ -351,7 +366,18 @@ private enum CLIMode {
             if syntheticBench {
                 runSyntheticBenchmark(layout: layout, duration: duration, simSpec: simSpec, simHiDPI: simHiDPI, vsync: vsync)
             } else {
-                runTestSplit(layout: layout, duration: duration, simSpec: simSpec, simHiDPI: simHiDPI, animate: animate, vsync: vsync)
+                runTestSplit(
+                    layout: layout,
+                    duration: duration,
+                    simSpec: simSpec,
+                    simHiDPI: simHiDPI,
+                    animate: animate,
+                    vsync: vsync,
+                    decoupledCursor: decoupledCursor,
+                    directScanout: directScanout,
+                    cap60Hz: cap60Hz,
+                    cursorTest: cursorTest
+                )
             }
             return true
 
@@ -598,7 +624,11 @@ private enum CLIMode {
         simSpec: (w: Int, h: Int, hz: Double)?,
         simHiDPI: Bool,
         animate: Bool,
-        vsync: Bool
+        vsync: Bool,
+        decoupledCursor: Bool,
+        directScanout: Bool,
+        cap60Hz: Bool,
+        cursorTest: Bool
     ) {
         Log.echoToStderr = true
         let app = NSApplication.shared
@@ -639,14 +669,20 @@ private enum CLIMode {
 
         var cfg = VSplitConfig()
         cfg.displaySyncEnabled = vsync
+        cfg.decoupledCursorLayer = decoupledCursor
+        cfg.directColorScanout = directScanout
+        cfg.virtualRefreshCap = cap60Hz ? .hz60 : .native
         cfg.showStatsOverlay = false
         cfg.gatherWindowsOnActivate = false
 
         @MainActor final class TestRunState {
             var testWindows: [NSWindow] = []
             var animTimer: Timer?
+            var cursorTimer: Timer?
             var statsSamples: [CompositorStats] = []
             var startedAnim = false
+            var startedCursor = false
+            var cursorTick: Double = 0
         }
 
         DispatchQueue.main.async {
@@ -689,6 +725,21 @@ private enum CLIMode {
                                 }
                             }
                         }
+                        if cursorTest && !runState.startedCursor {
+                            runState.startedCursor = true
+                            let vBounds = info.virtualDisplayIDs.map { CGDisplayBounds($0) }
+                            let union = vBounds.reduce(CGRect.null) { $0.union($1) }
+                            runState.cursorTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { _ in
+                                MainActor.assumeIsolated {
+                                    runState.cursorTick += 1
+                                    let t = (sin(runState.cursorTick * 0.08) + 1.0) * 0.5
+                                    let x = union.minX + 40 + t * max(1, union.width - 80)
+                                    let y = union.midY + sin(runState.cursorTick * 0.13) * min(180, union.height * 0.25)
+                                    CGWarpMouseCursorPosition(CGPoint(x: x, y: y))
+                                    CGAssociateMouseAndMouseCursorPosition(1)
+                                }
+                            }
+                        }
                         if mgr.stats.compositeFPS > 0 && runState.statsSamples.last != mgr.stats {
                             runState.statsSamples.append(mgr.stats)
                             let s = mgr.stats
@@ -720,6 +771,7 @@ private enum CLIMode {
             DispatchQueue.main.asyncAfter(deadline: .now() + duration + 1.5) {
                 poll.invalidate()
                 runState.animTimer?.invalidate()
+                runState.cursorTimer?.invalidate()
                 for w in runState.testWindows { w.close() }
                 runState.testWindows.removeAll()
 
@@ -751,19 +803,28 @@ private enum CLIMode {
 
 private final class AnimatedLoadView: NSView {
     private var tick: CGFloat = 0
+    private let boxLayer = CALayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        boxLayer.backgroundColor = NSColor.systemOrange.cgColor
+        boxLayer.cornerRadius = 16
+        boxLayer.actions = ["position": NSNull(), "bounds": NSNull(), "frame": NSNull()]
+        layer?.addSublayer(boxLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
     func step() {
         tick += 1
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedHue: (tick.truncatingRemainder(dividingBy: 360)) / 360.0, saturation: 0.55, brightness: 0.25, alpha: 1).setFill()
-        dirtyRect.fill()
+        let bg = NSColor(calibratedHue: (tick.truncatingRemainder(dividingBy: 360)) / 360.0, saturation: 0.55, brightness: 0.25, alpha: 1).cgColor
         let phase = (tick.truncatingRemainder(dividingBy: 120)) / 120.0
-        let box = NSRect(x: phase * (bounds.width - 120), y: bounds.midY - 60, width: 120, height: 120)
-        NSColor.systemOrange.setFill()
-        NSBezierPath(roundedRect: box, xRadius: 16, yRadius: 16).fill()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.backgroundColor = bg
+        boxLayer.frame = CGRect(x: phase * max(0, bounds.width - 120), y: bounds.midY - 60, width: 120, height: 120)
+        CATransaction.commit()
     }
 }
 

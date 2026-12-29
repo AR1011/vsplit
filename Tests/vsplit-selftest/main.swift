@@ -444,6 +444,7 @@ runTest("VSplitConfig lossy profile decoding and virtualRefreshCap round-trip") 
     check(decoded.profiles.count == 1, "preserves valid profile when another profile is corrupted")
     check(decoded.profiles["GOOD-UUID"]?.layout == .even3, "valid profile decoded intact")
     check(decoded.virtualRefreshCap == .hz60, "virtualRefreshCap decodes hz60")
+    check(decoded.decoupledCursorLayer == true, "decoupledCursorLayer defaults to true for backward compatibility")
 }
 
 runTest("UpdateChecker semver comparison and strict release URL validation") {
