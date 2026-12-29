@@ -75,6 +75,11 @@ public struct VSplitConfig: Codable, Equatable, Sendable {
     /// Zero-Metal direct IOSurface CALayer compositor: binds each virtual display's IOSurface directly to an opaque
     /// CALayer (0% VSplit GPU, -88 MB VRAM, zero nextDrawable() stalls, and per-pane independence).
     public var useDirectSurfaceCompositor: Bool = true
+    /// Cap unfocused background virtual displays to 60 Hz while keeping the active/cursor pane at native refresh rate
+    /// (cuts WindowServer + ScreenCaptureKit GPU load on multi-pane 120-240 Hz setups with zero lag on the active pane).
+    public var adaptivePanePacing: Bool = false
+    /// Opt-in: check GitHub Releases once on app launch and show a subtle "Update available" badge in the menu bar panel.
+    public var checkUpdatesOnLaunch: Bool = false
     /// When false (default), CAMetalLayer presents immediately without waiting for VSync (~4 ms vs ~14 ms).
     public var displaySyncEnabled: Bool = false
     /// Capture and composite in 10-bit wide color (ARGB2101010) instead of 8-bit BGRA.
@@ -113,6 +118,8 @@ public struct VSplitConfig: Codable, Equatable, Sendable {
         defaultUltrawideLayout = decodedLayout.isSplit ? decodedLayout : d.defaultUltrawideLayout
         customRatios = (try? c.decodeIfPresent([Double].self, forKey: .customRatios)) ?? d.customRatios
         useDirectSurfaceCompositor = (try? c.decodeIfPresent(Bool.self, forKey: .useDirectSurfaceCompositor)) ?? d.useDirectSurfaceCompositor
+        adaptivePanePacing = (try? c.decodeIfPresent(Bool.self, forKey: .adaptivePanePacing)) ?? d.adaptivePanePacing
+        checkUpdatesOnLaunch = (try? c.decodeIfPresent(Bool.self, forKey: .checkUpdatesOnLaunch)) ?? d.checkUpdatesOnLaunch
         displaySyncEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .displaySyncEnabled)) ?? d.displaySyncEnabled
         tenBitColor = (try? c.decodeIfPresent(Bool.self, forKey: .tenBitColor)) ?? d.tenBitColor
         lowLatencyCursor = (try? c.decodeIfPresent(Bool.self, forKey: .lowLatencyCursor)) ?? d.lowLatencyCursor

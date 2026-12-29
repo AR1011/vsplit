@@ -10,6 +10,14 @@ public enum CursorCanvasProjector {
         public let visible: Bool
         /// Pixel rectangle on the Metal canvas (origin top-left).
         public let canvasRectPx: CGRect
+        /// Index of the virtual display pane currently containing the pointer, or -1 if outside.
+        public let paneIndex: Int
+
+        public init(visible: Bool, canvasRectPx: CGRect, paneIndex: Int = -1) {
+            self.visible = visible
+            self.canvasRectPx = canvasRectPx
+            self.paneIndex = paneIndex
+        }
     }
 
     public static func project(
@@ -21,12 +29,12 @@ public enum CursorCanvasProjector {
     ) -> ProjectedCursor {
         guard virtualBounds.count == paneRectsPx.count,
               cursorSizePt.width > 0, cursorSizePt.height > 0 else {
-            return ProjectedCursor(visible: false, canvasRectPx: .zero)
+            return ProjectedCursor(visible: false, canvasRectPx: .zero, paneIndex: -1)
         }
 
         // Prefer strict half-open contains first so shared interior seams match unambiguously.
         if let idx = virtualBounds.firstIndex(where: { $0.width > 0 && $0.height > 0 && $0.contains(cgPoint) }) {
-            return makeProjection(cgPoint: cgPoint, vb: virtualBounds[idx], pxRect: paneRectsPx[idx], cursorSizePt: cursorSizePt, hotSpotPt: hotSpotPt)
+            return makeProjection(paneIndex: idx, cgPoint: cgPoint, vb: virtualBounds[idx], pxRect: paneRectsPx[idx], cursorSizePt: cursorSizePt, hotSpotPt: hotSpotPt)
         }
 
         // Second pass with inclusive maxX/maxY so the cursor stays visible at the bottom pixel row (auto-hide Dock)
@@ -36,13 +44,14 @@ public enum CursorCanvasProjector {
                 && cgPoint.x >= vb.minX && cgPoint.x <= vb.maxX
                 && cgPoint.y >= vb.minY && cgPoint.y <= vb.maxY
         }) {
-            return makeProjection(cgPoint: cgPoint, vb: virtualBounds[idx], pxRect: paneRectsPx[idx], cursorSizePt: cursorSizePt, hotSpotPt: hotSpotPt)
+            return makeProjection(paneIndex: idx, cgPoint: cgPoint, vb: virtualBounds[idx], pxRect: paneRectsPx[idx], cursorSizePt: cursorSizePt, hotSpotPt: hotSpotPt)
         }
 
-        return ProjectedCursor(visible: false, canvasRectPx: .zero)
+        return ProjectedCursor(visible: false, canvasRectPx: .zero, paneIndex: -1)
     }
 
     private static func makeProjection(
+        paneIndex: Int,
         cgPoint: CGPoint,
         vb: CGRect,
         pxRect: CGRect,
@@ -59,7 +68,8 @@ public enum CursorCanvasProjector {
         let originY = pxRect.minY + localY - hotSpotPt.y * scaleY
         return ProjectedCursor(
             visible: true,
-            canvasRectPx: CGRect(x: originX, y: originY, width: wPx, height: hPx)
+            canvasRectPx: CGRect(x: originX, y: originY, width: wPx, height: hPx),
+            paneIndex: paneIndex
         )
     }
 }
@@ -99,6 +109,8 @@ private enum CursorSeedBridge {
 public final class CursorOverlayTracker {
     public var onShapeChange: ((CursorShapeSnapshot) -> Void)?
     public var onPositionChange: ((CursorCanvasProjector.ProjectedCursor) -> Void)?
+    /// Fired when the pointer moves onto a different virtual display pane index (for adaptive unfocused-pane pacing).
+    public var onActivePaneChange: ((Int) -> Void)?
     /// Optional unified pointer-guard hook invoked once per sampled Cocoa pointer location BEFORE projection.
     /// Return a warped CoreGraphics point if the guard redirected the pointer off the parked physical display.
     public var onPointerSample: ((NSPoint) -> CGPoint?)?
@@ -118,6 +130,7 @@ public final class CursorOverlayTracker {
     private var isIdlePolling = false
     private var pollTickCount: UInt64 = 0
     private var lastProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
+    private var lastActivePaneIndex: Int = -1
 
     private var shapeTimer: Timer?
     private var globalMonitor: Any?
@@ -225,6 +238,7 @@ public final class CursorOverlayTracker {
         lastCursorSeed = nil
         lastShapeHash = nil
         lastProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
+        lastActivePaneIndex = -1
     }
 
     /// Re-engages active 60 Hz fallback polling (e.g., on Mission Control entry where NSEvent monitors may pause).
@@ -337,6 +351,10 @@ public final class CursorOverlayTracker {
                 cursorSizePt: currentSizePt,
                 hotSpotPt: currentHotSpotPt
             )
+        }
+        if projected.paneIndex >= 0 && projected.paneIndex != lastActivePaneIndex {
+            lastActivePaneIndex = projected.paneIndex
+            onActivePaneChange?(projected.paneIndex)
         }
         if force || projected != lastProjected {
             lastProjected = projected

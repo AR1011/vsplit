@@ -57,7 +57,7 @@ public enum UpdateChecker {
     }
 
     public static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.6"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.7"
     }
 
     /// Returns true if the currently running VSplit.app is a Developer ID-signed `.app` bundle in a writable

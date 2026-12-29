@@ -446,6 +446,8 @@ runTest("VSplitConfig lossy profile decoding and virtualRefreshCap round-trip") 
     check(decoded.virtualRefreshCap == .hz60, "virtualRefreshCap decodes hz60")
     check(decoded.decoupledCursorLayer == true, "decoupledCursorLayer defaults to true for backward compatibility")
     check(decoded.useDirectSurfaceCompositor == true, "useDirectSurfaceCompositor defaults to true for backward compatibility")
+    check(decoded.adaptivePanePacing == false, "adaptivePanePacing defaults to false")
+    check(decoded.checkUpdatesOnLaunch == false, "checkUpdatesOnLaunch defaults to false (offline by default)")
 }
 
 runTest("UpdateChecker semver comparison and strict release URL validation") {

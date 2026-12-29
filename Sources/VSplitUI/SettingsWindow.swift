@@ -64,9 +64,6 @@ public struct SettingsRootView: View {
     @State private var customSplit1: Double = 0.60
     @State private var customSplit2: Double = 0.50
     @State private var customSplit4: Double = 0.52
-    @State private var checkingUpdates = false
-    @State private var updateStatus: UpdateCheckResult?
-    @State private var installState: UpdateInstallState = .idle
     private let previewMode: Bool
 
     public init(manager: SplitManager, previewLaunchAtLogin: Bool? = nil) {
@@ -196,6 +193,15 @@ public struct SettingsRootView: View {
                 )) {
                     Text("Zero-Metal direct IOSurface scanout")
                     Text("Binds each virtual display directly to a Core Animation hardware layer (0% VSplit GPU, -88 MB VRAM, zero drawable stalls).")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+
+                Toggle(isOn: Binding(
+                    get: { manager.config.adaptivePanePacing },
+                    set: { val in manager.updateConfig { $0.adaptivePanePacing = val } }
+                )) {
+                    Text("Adaptive unfocused-pane pacing")
+                    Text("Keeps the pane under your cursor at full native refresh rate while softly capping background panes to 60 Hz.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
 
@@ -339,11 +345,16 @@ public struct SettingsRootView: View {
                     Text("⌃⌥⇧1 – ⌃⌥⇧4").monospaced()
                 }
 
+                Toggle("Check for updates on launch", isOn: Binding(
+                    get: { manager.config.checkUpdatesOnLaunch },
+                    set: { val in manager.updateConfig { $0.checkUpdatesOnLaunch = val } }
+                ))
+
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Updates (v\(UpdateChecker.currentVersion))")
                             .font(.system(size: 12))
-                        switch installState {
+                        switch manager.updateInstallState {
                         case .downloading:
                             Text("Downloading update…")
                                 .font(.system(size: 11)).foregroundStyle(Color.accentColor)
@@ -357,7 +368,7 @@ public struct SettingsRootView: View {
                             Text(msg)
                                 .font(.system(size: 11)).foregroundStyle(.orange)
                         case .idle:
-                            if let status = updateStatus {
+                            if let status = manager.updateStatus {
                                 switch status {
                                 case .upToDate:
                                     Text("You're up to date.")
@@ -373,50 +384,23 @@ public struct SettingsRootView: View {
                         }
                     }
                     Spacer()
-                    if installState == .downloading || installState == .verifying || installState == .installing {
+                    if manager.updateInstallState == .downloading
+                        || manager.updateInstallState == .verifying
+                        || manager.updateInstallState == .installing {
                         ProgressView().controlSize(.small)
-                    } else if case .updateAvailable(let latest, _, let pageURL, let zipURL, let shaURL) = updateStatus {
-                        if let zipURL, let shaURL, UpdateChecker.canSelfUpdate {
+                    } else if case .updateAvailable(_, _, let pageURL, let zipURL, let shaURL) = manager.updateStatus {
+                        if zipURL != nil, shaURL != nil, UpdateChecker.canSelfUpdate {
                             Button("Install & Relaunch") {
-                                installState = .downloading
-                                Task {
-                                    let res = await UpdateChecker.downloadVerifyAndInstall(
-                                        expectedVersion: latest,
-                                        zipURL: zipURL,
-                                        sha256URL: shaURL,
-                                        onState: { st in
-                                            Task { @MainActor in installState = st }
-                                        },
-                                        prepareForExit: {
-                                            manager.shutdown()
-                                        }
-                                    )
-                                    await MainActor.run {
-                                        switch res {
-                                        case .success:
-                                            NSApp.terminate(nil)
-                                        case .failure(let err):
-                                            installState = .failed(err.localizedDescription)
-                                        }
-                                    }
-                                }
+                                manager.installAvailableUpdate()
                             }
                         } else {
                             Button("Download…") { NSWorkspace.shared.open(pageURL) }
                         }
-                    } else if checkingUpdates {
+                    } else if manager.checkingUpdates {
                         ProgressView().controlSize(.small)
                     } else {
                         Button("Check for Updates…") {
-                            checkingUpdates = true
-                            installState = .idle
-                            Task {
-                                let res = await UpdateChecker.checkNow()
-                                await MainActor.run {
-                                    updateStatus = res
-                                    checkingUpdates = false
-                                }
-                            }
+                            manager.checkForUpdates()
                         }
                     }
                 }

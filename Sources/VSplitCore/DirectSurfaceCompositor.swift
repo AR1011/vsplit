@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import CoreVideo
 import Foundation
@@ -51,6 +52,18 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
     private let commitQueue = DispatchQueue(label: "dev.vsplit.direct.commit", qos: .userInteractive)
     private let commitSource: DispatchSourceUserDataOr
     private let lock = OSAllocatedUnfairLock()
+    /// Optional macOS 14+ `CADisplayLink` bound to `CanvasWindow` when `displaySyncEnabled == true` (Exp 2).
+    /// Auto-pauses at 0% CPU when idle and flushes dirty pane IOSurfaces + cursor strictly on the physical vblank.
+    private var displayLink: CADisplayLink?
+    private var displayLinkTarget: DisplayLinkProxy?
+
+    private final class DisplayLinkProxy: NSObject {
+        weak var owner: DirectSurfaceCompositor?
+        init(_ owner: DirectSurfaceCompositor) { self.owner = owner }
+        @objc func tick(_ link: CADisplayLink) {
+            owner?.handleDisplayLinkTick(link)
+        }
+    }
 
     // Protected by `lock`
     private var pendingBuffers: [CVPixelBuffer?]
@@ -198,6 +211,16 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
         }
         timer?.cancel()
         commitSource.cancel()
+        if Thread.isMainThread {
+            displayLink?.invalidate()
+            displayLink = nil
+            displayLinkTarget = nil
+        } else {
+            let dl = displayLink
+            displayLink = nil
+            displayLinkTarget = nil
+            DispatchQueue.main.async { dl?.invalidate() }
+        }
 
         // Detach IOSurfaces from CoreAnimation layers BEFORE releasing retained CVPixelBuffers so SCK pools stay clean.
         commitQueue.async { [paneLayers, cursorLayer, lock] in
@@ -218,12 +241,63 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
         // Direct IOSurface layers hold no MTLTexture cache; retained latest buffers rotate naturally on next frame.
     }
 
+    /// Attaches an auto-pausing macOS 14+ `CADisplayLink` to `window` when `displaySyncEnabled == true` so
+    /// dirty pane commits align cleanly to the physical display's exact vblank phase.
+    @MainActor
+    public func attachDisplayLink(to window: NSWindow) {
+        displayLink?.invalidate()
+        displayLink = nil
+        displayLinkTarget = nil
+        let wantsSync = lock.withLock { displaySyncEnabled }
+        guard wantsSync else { return }
+        let proxy = DisplayLinkProxy(self)
+        let link = window.displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+        let hz = Float(max(30.0, min(240.0, refreshRate)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: hz, preferred: hz)
+        link.isPaused = true
+        link.add(to: .main, forMode: .common)
+        self.displayLinkTarget = proxy
+        self.displayLink = link
+        Log.info("direct-surface: attached CADisplayLink (\(Int(hz))Hz vblank-synced commits)")
+    }
+
+    private func wakeCommitPath() {
+        let usesLink = lock.withLock { displaySyncEnabled }
+        if usesLink {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let link = self.displayLink else { return }
+                let dead = self.lock.withLock { self.stopped }
+                if !dead && link.isPaused {
+                    link.isPaused = false
+                }
+            }
+        } else {
+            commitSource.or(data: 1)
+        }
+    }
+
+    private func handleDisplayLinkTick(_ link: CADisplayLink) {
+        let hasWork: Bool = lock.withLock {
+            guard !stopped else { return false }
+            return dirtyPaneMask != 0 || cursorImageDirty || cursorPosDirty
+        }
+        guard hasWork else {
+            link.isPaused = true
+            return
+        }
+        flushCommitNow(enforcePacing: false)
+    }
+
     public func setDisplaySyncEnabled(_ enabled: Bool) {
         lock.withLock { displaySyncEnabled = enabled }
     }
 
     public func setTransientVSync(_ active: Bool) {
         lock.withLock { transientVSync = active }
+        let hz = Float(active ? min(refreshRate, 60.0) : max(30.0, min(240.0, refreshRate)))
+        DispatchQueue.main.async { [weak self] in
+            self?.displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: hz, preferred: hz)
+        }
     }
 
     public func setShowSeamDivider(_ show: Bool) {
@@ -276,7 +350,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             return true
         }
         if shouldSignal {
-            commitSource.or(data: 1)
+            wakeCommitPath()
         }
     }
 
@@ -292,7 +366,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             return true
         }
         if shouldSignal {
-            commitSource.or(data: 1)
+            wakeCommitPath()
         }
     }
 
@@ -304,7 +378,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             return true
         }
         if shouldSignal {
-            commitSource.or(data: 1)
+            wakeCommitPath()
         }
     }
 
@@ -318,7 +392,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             return true
         }
         if shouldSignal {
-            commitSource.or(data: 1)
+            wakeCommitPath()
         }
     }
 
@@ -389,12 +463,16 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             dirtyPaneMask |= (UInt64(1) << UInt64(paneIndex))
         }
         lock.unlock()
-        commitSource.or(data: 1)
+        wakeCommitPath()
     }
 
     // MARK: - Single Coalesced CoreAnimation Transaction Commit
 
     private func flushIfReady() {
+        flushCommitNow(enforcePacing: true)
+    }
+
+    private func flushCommitNow(enforcePacing: Bool) {
         let now = CACurrentMediaTime()
         enum Action {
             case none
@@ -417,17 +495,19 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             let hasWork = dirtyPaneMask != 0 || cursorImageDirty || cursorPosDirty
             guard hasWork else { return .none }
 
-            // Coalesce commits to <= display refresh rate (or <= 60 Hz during Mission Control) so high-polling
-            // mice (240-1000 Hz) and multi-pane SCK bursts never flood CARenderServer with back-to-back Mach IPC.
-            let targetHz = transientVSync ? min(refreshRate, 60.0) : refreshRate
-            let minInterval = 0.94 / targetHz
-            let elapsed = max(0, now - lastCommitSec)
-            if elapsed < minInterval {
-                if !pacedRetryScheduled {
-                    pacedRetryScheduled = true
-                    return .delay(minInterval - elapsed)
+            if enforcePacing {
+                // Coalesce commits to <= display refresh rate (or <= 60 Hz during Mission Control) so high-polling
+                // mice (240-1000 Hz) and multi-pane SCK bursts never flood CARenderServer with back-to-back Mach IPC.
+                let targetHz = transientVSync ? min(refreshRate, 60.0) : refreshRate
+                let minInterval = 0.94 / targetHz
+                let elapsed = max(0, now - lastCommitSec)
+                if elapsed < minInterval {
+                    if !pacedRetryScheduled {
+                        pacedRetryScheduled = true
+                        return .delay(minInterval - elapsed)
+                    }
+                    return .none
                 }
-                return .none
             }
 
             pacedRetryScheduled = false

@@ -162,8 +162,12 @@ with timeout of 90 seconds
       set icon size of vo to 128
       set text size of vo to 13
       set background picture of vo to file ".background:background.tiff"
-      set position of item "VSplit.app" of disk "VSplit" to {140, 170}
-      set position of item "Applications" of disk "VSplit" to {400, 170}
+      repeat 20 times
+        if (exists item "VSplit.app") and (exists item "Applications") then exit repeat
+        delay 0.25
+      end repeat
+      set position of item "VSplit.app" of container window to {140, 170}
+      set position of item "Applications" of container window to {400, 170}
       close
       open
       delay 1

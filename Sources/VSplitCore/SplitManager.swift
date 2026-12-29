@@ -74,6 +74,10 @@ public final class SplitManager: ObservableObject {
     @Published public private(set) var strandedWindowApps: [String] = []
     /// Transient operation error (e.g. infeasible layout selected while another split remains active).
     @Published public private(set) var lastOperationError: String?
+    /// Latest update check result (shared between Settings and the optional Menu Bar badge).
+    @Published public private(set) var updateStatus: UpdateCheckResult?
+    @Published public private(set) var checkingUpdates: Bool = false
+    @Published public private(set) var updateInstallState: UpdateInstallState = .idle
     @Published public var config: VSplitConfig
 
     /// Optional factory provided by the UI layer to install a SwiftUI stats overlay on the CanvasWindow.
@@ -81,6 +85,8 @@ public final class SplitManager: ObservableObject {
 
     /// Optional simulated physical display ID used only in CLI test/benchmark modes.
     public var simulatedPhysicalID: CGDirectDisplayID?
+    /// Unfocused pane refresh ceiling used when `config.adaptivePanePacing` is enabled (default 60 Hz; overridable in CLI benchmarks).
+    public var unfocusedPaneCapHz: Double = 60.0
 
     private let virtualDisplays = VirtualDisplaySet()
     private let topology = DisplayTopology()
@@ -140,6 +146,8 @@ public final class SplitManager: ObservableObject {
     private var permissionTimer: Timer?
     private var activeMonitorTimer: Timer?
     private var missionControlKeyMonitor: Any?
+    private var activePaneIndex: Int = 0
+    private var paneFocusWork: DispatchWorkItem?
     private let auditQueue = DispatchQueue(label: "dev.vsplit.audit", qos: .utility)
     private var auditInFlight = false
     private var missionControlHoldUntil: Date = .distantPast
@@ -180,9 +188,18 @@ public final class SplitManager: ObservableObject {
         self.cursorOverlay.onPointerSample = { [weak self] cocoa in
             self?.cursorGuard.checkPointer(cocoaLocation: cocoa)
         }
+        self.cursorOverlay.onActivePaneChange = { [weak self] newPane in
+            self?.handleActivePaneChanged(newPane)
+        }
         refreshDisplays()
         registerSystemObservers()
         updatePermissionWatcher()
+        if config.checkUpdatesOnLaunch {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let self, !self.isShutDown else { return }
+                self.checkForUpdates()
+            }
+        }
     }
 
     deinit {
@@ -625,11 +642,57 @@ public final class SplitManager: ObservableObject {
             // Rebuilding the compositor gives CanvasWindow a clean switch between Direct IOSurface CALayer,
             // CAMetalDisplayLink, and immediate Metal present.
             _ = restartPipelineForActiveSession(info)
+        } else if old.adaptivePanePacing != config.adaptivePanePacing,
+                  case .active = state, !isSystemPaused {
+            applyAdaptivePanePacing()
         }
     }
 
     public func toggleStatsOverlay() {
         updateConfig { $0.showStatsOverlay.toggle() }
+    }
+
+    /// Manually checks GitHub Releases for a newer version of VSplit and publishes `updateStatus`.
+    public func checkForUpdates() {
+        guard !checkingUpdates else { return }
+        checkingUpdates = true
+        updateInstallState = .idle
+        Task {
+            let res = await UpdateChecker.checkNow()
+            await MainActor.run {
+                self.updateStatus = res
+                self.checkingUpdates = false
+            }
+        }
+    }
+
+    /// Downloads, cryptographically verifies (SHA-256 + pinned Developer ID Team ID + Gatekeeper notarization),
+    /// safely tears down any active split, atomically swaps VSplit.app, and relaunches.
+    public func installAvailableUpdate() {
+        guard case .updateAvailable(let latest, _, _, let zipURL?, let shaURL?) = updateStatus,
+              UpdateChecker.canSelfUpdate else { return }
+        updateInstallState = .downloading
+        Task {
+            let res = await UpdateChecker.downloadVerifyAndInstall(
+                expectedVersion: latest,
+                zipURL: zipURL,
+                sha256URL: shaURL,
+                onState: { [weak self] st in
+                    Task { @MainActor [weak self] in self?.updateInstallState = st }
+                },
+                prepareForExit: { [weak self] in
+                    self?.shutdown()
+                }
+            )
+            await MainActor.run {
+                switch res {
+                case .success:
+                    NSApp.terminate(nil)
+                case .failure(let err):
+                    self.updateInstallState = .failed(err.localizedDescription)
+                }
+            }
+        }
     }
 
     // MARK: - Activation Completion
@@ -947,6 +1010,9 @@ public final class SplitManager: ObservableObject {
         self.canvasWindow = window
         updateCanvasOverlayAttachment()
         window.syncToPhysicalScreen()
+        if let directComp = comp as? DirectSurfaceCompositor {
+            directComp.attachDisplayLink(to: window)
+        }
         comp.clearToBlack()
 
         // Presentation-aware blackout watchdog: prevents trapping a clamshell user behind a blank CanvasWindow
@@ -965,10 +1031,6 @@ public final class SplitManager: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: watchdog)
 
         // Start unified low-latency cursor tracker when enabled (captures run with showsCursor = false).
-        // - In DirectSurfaceCompositor mode, cursor updates coalesce into the SAME CATransaction as pane surfaces
-        //   (0 Metal redraws, 0 CARenderServer IPC storms).
-        // - In MetalCompositor mode, `decoupledCursorLayer` moves an independent CALayer sublayer (0 Metal redraws
-        //   on static desktops) or blends inside Metal when disabled.
         if config.lowLatencyCursor {
             let canvasSize = CGSize(width: canvasW, height: canvasH)
             if config.useDirectSurfaceCompositor {
@@ -1003,11 +1065,9 @@ public final class SplitManager: ObservableObject {
         }
 
         var streams: [PaneCapture] = []
-        let initialThrottle: Double? = lastMissionControlActive ? 60.0 : nil
-        // In Direct-to-Display / DirectSurface fast path, omit forced SCK color conversion so SCK passes
-        // through the virtual display's native IOSurface without an extra full-screen color-matching GPU pass.
         let captureColorSpace: CFString? = canonicalName
         let captureQueueDepth = 4
+        activePaneIndex = preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs)
         for vd in virtuals {
             let cap = makePaneCapture(
                 vd: vd,
@@ -1016,7 +1076,7 @@ public final class SplitManager: ObservableObject {
                 queueDepth: captureQueueDepth,
                 gen: gen,
                 pipeTok: pipeTok,
-                initialThrottledFPS: (vd.spec.refreshRate > 61.0) ? initialThrottle : nil
+                initialThrottledFPS: desiredCaptureThrottle(for: vd.spec.index, paneRefreshRate: vd.spec.refreshRate)
             )
             cap.start()
             streams.append(cap)
@@ -1192,6 +1252,8 @@ public final class SplitManager: ObservableObject {
         firstFrameWatchdog = nil
         captureRecoveryWork?.cancel()
         captureRecoveryWork = nil
+        paneFocusWork?.cancel()
+        paneFocusWork = nil
         stallCooldownWork?.cancel()
         stallCooldownWork = nil
         pendingStoppedPanes.removeAll()
@@ -1204,6 +1266,7 @@ public final class SplitManager: ObservableObject {
             missionControlKeyMonitor = nil
         }
         missionControlHoldUntil = .distantPast
+        auditFastUntil = .distantPast
         lastMissionControlActive = false
         cursorGuard.stop()
         cursorOverlay.stop()
@@ -1242,37 +1305,99 @@ public final class SplitManager: ObservableObject {
         return true
     }
 
-    // MARK: - Continuous Stranded-Window & Mission Control Guard
+    private func desiredCaptureThrottle(for paneIndex: Int, paneRefreshRate: Double) -> Double? {
+        guard paneRefreshRate > 61.0 else { return nil }
+        if lastMissionControlActive {
+            return 60.0
+        }
+        if config.adaptivePanePacing && paneIndex != activePaneIndex {
+            return min(paneRefreshRate, max(15.0, unfocusedPaneCapHz))
+        }
+        return nil
+    }
+
+    private func handleActivePaneChanged(_ newPane: Int) {
+        guard config.adaptivePanePacing, !isSystemPaused, !lastMissionControlActive, case .active = state else {
+            activePaneIndex = newPane
+            return
+        }
+        guard newPane != activePaneIndex else { return }
+        paneFocusWork?.cancel()
+        // Immediately promote the newly entered pane to native refresh rate (0 ms lag), while waiting 300 ms
+        // before capping the previous pane so quick mouse sweeps never thrash SCStream.updateConfiguration.
+        if newPane >= 0 && newPane < captures.count && captures[newPane].refreshRate > 61.0 {
+            captures[newPane].setThrottledFPS(nil)
+        }
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isSystemPaused, !self.lastMissionControlActive else { return }
+                self.activePaneIndex = newPane
+                self.applyAdaptivePanePacing()
+            }
+        }
+        paneFocusWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
+    }
+
+    private func applyAdaptivePanePacing() {
+        guard !isSystemPaused else { return }
+        for (idx, cap) in captures.enumerated() {
+            cap.setThrottledFPS(desiredCaptureThrottle(for: idx, paneRefreshRate: cap.refreshRate))
+        }
+    }
+
+    // MARK: - Event-Driven Stranded-Window & Mission Control Guard (0 Hz Idle)
 
     private func startActiveMonitorTimer(gen: UInt64) {
         activeMonitorTimer?.invalidate()
+        activeMonitorTimer = nil
         if let m = missionControlKeyMonitor {
             NSEvent.removeMonitor(m)
             missionControlKeyMonitor = nil
         }
         missionControlHoldUntil = .distantPast
         lastMissionControlActive = false
-        let pipeTok = pipelineToken
 
-        // Early Mission Control & Space-switch key hint (where delivered by macOS): throttles SCStream + Metal
-        // to 60 fps during the transition animation (standard F3 = 99, Apple MC key = 160, Ctrl+Up/Down/Left/Right).
-        missionControlKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let code = event.keyCode
-            let ctrl = event.modifierFlags.contains(.control)
-            let isMissionControlKey = (code == 99 || code == 160) // F3 / Mission Control key
-                || (ctrl && (code == 126 || code == 125)) // Ctrl+Up / Ctrl+Down
-            let isSpaceSwitchKey = ctrl && (code == 123 || code == 124) // Ctrl+Left / Ctrl+Right
-            if isMissionControlKey {
-                Task { @MainActor [weak self] in
-                    self?.engageMissionControlThrottle(holdSeconds: 0.85, reason: "shortcut")
+        // Early Mission Control, Space-switch, and trackpad gesture hints: wakes fast 0.35s auditing
+        // on demand so steady-state idle desktops incur 0 Hz timer wakeups and 0 WindowServer lock traffic.
+        let hintMask: NSEvent.EventTypeMask = [.keyDown, .beginGesture, .swipe]
+        missionControlKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: hintMask) { [weak self] event in
+            if event.type == .keyDown {
+                let code = event.keyCode
+                let ctrl = event.modifierFlags.contains(.control)
+                let isMissionControlKey = (code == 99 || code == 160) // F3 / Mission Control key
+                    || (ctrl && (code == 126 || code == 125)) // Ctrl+Up / Ctrl+Down
+                let isSpaceSwitchKey = ctrl && (code == 123 || code == 124) // Ctrl+Left / Ctrl+Right
+                if isMissionControlKey {
+                    Task { @MainActor [weak self] in
+                        self?.engageMissionControlThrottle(holdSeconds: 0.85, reason: "shortcut")
+                    }
+                } else if isSpaceSwitchKey {
+                    Task { @MainActor [weak self] in
+                        self?.engageMissionControlThrottle(holdSeconds: 0.45, reason: "space-switch")
+                    }
                 }
-            } else if isSpaceSwitchKey {
+            } else {
+                // Trackpad gesture started (e.g. 3-finger swipe up into Mission Control): burst-audit for 2.5s.
                 Task { @MainActor [weak self] in
-                    self?.engageMissionControlThrottle(holdSeconds: 0.45, reason: "space-switch")
+                    self?.scheduleAuditBurst(duration: 2.5)
                 }
             }
         }
 
+        // Run one initial 2.5s post-activation burst to verify clean state, then suspend to 0 Hz when idle.
+        scheduleAuditBurst(duration: 2.5)
+    }
+
+    private func scheduleAuditBurst(duration: TimeInterval) {
+        guard !isSystemPaused, case .active = state else { return }
+        let until = Date().addingTimeInterval(duration)
+        if until > auditFastUntil {
+            auditFastUntil = until
+        }
+        guard activeMonitorTimer == nil else { return }
+        let gen = generation
+        let pipeTok = pipelineToken
         let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.runActiveMonitorTick(expectedGen: gen, expectedPipeTok: pipeTok)
@@ -1289,7 +1414,7 @@ public final class SplitManager: ObservableObject {
         if newUntil > missionControlHoldUntil {
             missionControlHoldUntil = newUntil
         }
-        auditFastUntil = max(auditFastUntil, now.addingTimeInterval(3.0))
+        scheduleAuditBurst(duration: 3.0)
         applyMissionControlState(active: true, info: info, trigger: reason)
     }
 
@@ -1301,16 +1426,12 @@ public final class SplitManager: ObservableObject {
             WindowGather.cancelPendingMigrations()
             cursorOverlay.wakePolling()
             compositor?.setTransientVSync(true)
-            for cap in captures where cap.refreshRate > 61.0 {
-                cap.setThrottledFPS(60.0)
-            }
+            applyAdaptivePanePacing()
         } else {
             Log.info("mission control: ended; restoring native \(Int(info.physical.refreshRate.rounded())) Hz")
-            auditFastUntil = max(auditFastUntil, Date().addingTimeInterval(2.0))
+            scheduleAuditBurst(duration: 2.0)
             compositor?.setTransientVSync(false)
-            for cap in captures where cap.refreshRate > 61.0 {
-                cap.setThrottledFPS(nil)
-            }
+            applyAdaptivePanePacing()
             canvasWindow?.syncToPhysicalScreen()
             cursorGuard.refreshBounds()
             cursorOverlay.refreshBounds()
@@ -1323,14 +1444,20 @@ public final class SplitManager: ObservableObject {
 
     private func runActiveMonitorTick(expectedGen: UInt64, expectedPipeTok: UInt64, force: Bool = false) {
         guard generation == expectedGen, pipelineToken == expectedPipeTok,
-              !isSystemPaused, case .active(let info) = state else { return }
+              !isSystemPaused, case .active(let info) = state else {
+            activeMonitorTimer?.invalidate()
+            activeMonitorTimer = nil
+            return
+        }
         guard !auditInFlight else { return }
 
-        // Adaptive audit pacing: fast (0.35s) during Mission Control, stranded-window rescue, or right after
-        // Space switches/shortcuts; relaxes to 1.4s when steady-state idle to reduce WindowServer IPC lock traffic.
+        // Event-driven 0 Hz idle mode: once Mission Control has ended, no stranded windows remain, and the
+        // burst window expires, suspend the repeating timer completely (0 WindowServer lock IPC while idle).
         let now = Date()
-        let wantsFast = force || lastMissionControlActive || !strandedWindowApps.isEmpty || now < auditFastUntil
-        if !wantsFast && now.timeIntervalSince(lastAuditTickAt) < 1.35 {
+        let wantsActive = force || lastMissionControlActive || !strandedWindowApps.isEmpty || now < auditFastUntil
+        if !wantsActive {
+            activeMonitorTimer?.invalidate()
+            activeMonitorTimer = nil
             return
         }
         lastAuditTickAt = now
@@ -1420,7 +1547,7 @@ public final class SplitManager: ObservableObject {
             }
         } else {
             // Route through the coalesced off-main audit queue instead of blocking @MainActor on WindowServer IPC.
-            runActiveMonitorTick(expectedGen: expectedGen, expectedPipeTok: expectedPipeTok)
+            runActiveMonitorTick(expectedGen: expectedGen, expectedPipeTok: expectedPipeTok, force: true)
         }
     }
 
@@ -1579,8 +1706,12 @@ public final class SplitManager: ObservableObject {
             wnc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
                 let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 let pid = app?.processIdentifier ?? 0
+                let bundleID = app?.bundleIdentifier ?? ""
                 guard pid != 0 else { return }
                 Task { @MainActor [weak self] in
+                    if bundleID == "com.apple.dock" || bundleID == "com.apple.exposelauncher" {
+                        self?.scheduleAuditBurst(duration: 3.0)
+                    }
                     self?.rescueActivatedOrLaunchedApp(pid: pid)
                     // Second pass at +0.4s catches windows revealed only after a Space-switch animation finishes.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
@@ -1593,8 +1724,12 @@ public final class SplitManager: ObservableObject {
             wnc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
                 let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 let pid = app?.processIdentifier ?? 0
+                let bundleID = app?.bundleIdentifier ?? ""
                 guard pid != 0 else { return }
                 Task { @MainActor [weak self] in
+                    if bundleID == "com.apple.exposelauncher" {
+                        self?.scheduleAuditBurst(duration: 3.0)
+                    }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                         self?.rescueActivatedOrLaunchedApp(pid: pid)
                     }
@@ -1608,6 +1743,7 @@ public final class SplitManager: ObservableObject {
             wnc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, case .active = self.state, !self.isSystemPaused else { return }
+                    self.scheduleAuditBurst(duration: 2.5)
                     self.canvasWindow?.syncToPhysicalScreen()
                     self.cursorGuard.refreshBounds()
                     self.cursorOverlay.refreshBounds()

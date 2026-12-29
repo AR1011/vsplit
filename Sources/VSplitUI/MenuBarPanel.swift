@@ -232,6 +232,53 @@ public struct MenuBarPanelView: View {
                     .padding(.bottom, 10)
             }
 
+            // Optional update-available badge (shown only after manual check or opt-in launch check)
+            if case .updateAvailable(let latest, _, let pageURL, let zipURL, let shaURL) = manager.updateStatus {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("VSplit \(latest) available")
+                            .font(.system(size: 11, weight: .semibold))
+                        switch manager.updateInstallState {
+                        case .downloading:
+                            Text("Downloading…").font(.system(size: 10)).foregroundStyle(.secondary)
+                        case .verifying:
+                            Text("Verifying signature…").font(.system(size: 10)).foregroundStyle(.secondary)
+                        case .installing:
+                            Text("Installing & relaunching…").font(.system(size: 10)).foregroundStyle(.secondary)
+                        case .failed(let msg):
+                            Text(msg).font(.system(size: 10)).foregroundStyle(.orange).lineLimit(2)
+                        case .idle:
+                            Text("Signed & notarized update ready.")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if manager.updateInstallState == .downloading
+                        || manager.updateInstallState == .verifying
+                        || manager.updateInstallState == .installing {
+                        ProgressView().controlSize(.small)
+                    } else if zipURL != nil, shaURL != nil, UpdateChecker.canSelfUpdate {
+                        Button("Update") {
+                            manager.installAvailableUpdate()
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Button("Download") {
+                            NSWorkspace.shared.open(pageURL)
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.accentColor.opacity(0.10)))
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+            }
+
             // Permission or error banner
             if !manager.hasScreenRecording {
                 PermissionWarningCard(

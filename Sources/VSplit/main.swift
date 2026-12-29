@@ -319,6 +319,7 @@ private enum CLIMode {
             var vsync = false
             var directSurface = true
             var decoupledCursor = true
+            var adaptivePacingHz: Double? = nil
             var directScanout = false
             var cap60Hz = false
             var cursorTest = false
@@ -354,6 +355,10 @@ private enum CLIMode {
                     decoupledCursor = false
                 case "--layer-cursor":
                     decoupledCursor = true
+                case "--adaptive-60hz":
+                    adaptivePacingHz = 60.0
+                case "--adaptive-30hz":
+                    adaptivePacingHz = 30.0
                 case "--direct-scanout":
                     directScanout = true
                 case "--cap-60hz":
@@ -380,6 +385,7 @@ private enum CLIMode {
                     vsync: vsync,
                     directSurface: directSurface,
                     decoupledCursor: decoupledCursor,
+                    adaptivePacingHz: adaptivePacingHz,
                     directScanout: directScanout,
                     cap60Hz: cap60Hz,
                     cursorTest: cursorTest
@@ -633,6 +639,7 @@ private enum CLIMode {
         vsync: Bool,
         directSurface: Bool,
         decoupledCursor: Bool,
+        adaptivePacingHz: Double?,
         directScanout: Bool,
         cap60Hz: Bool,
         cursorTest: Bool
@@ -678,6 +685,7 @@ private enum CLIMode {
         cfg.useDirectSurfaceCompositor = directSurface
         cfg.displaySyncEnabled = vsync
         cfg.decoupledCursorLayer = decoupledCursor
+        cfg.adaptivePanePacing = (adaptivePacingHz != nil)
         cfg.directColorScanout = directScanout
         cfg.virtualRefreshCap = cap60Hz ? .hz60 : .native
         cfg.showStatsOverlay = false
@@ -696,6 +704,9 @@ private enum CLIMode {
         DispatchQueue.main.async {
             let runState = TestRunState()
             let mgr = SplitManager(config: cfg)
+            if let capHz = adaptivePacingHz {
+                mgr.unfocusedPaneCapHz = capHz
+            }
             mgr.simulatedPhysicalID = simulatedID
             mgr.refreshDisplays()
 
