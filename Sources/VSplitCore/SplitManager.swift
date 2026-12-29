@@ -69,8 +69,11 @@ public final class SplitManager: ObservableObject {
     @Published public private(set) var stats: CompositorStats = .empty
     @Published public private(set) var hasScreenRecording: Bool = Permissions.hasScreenRecording
     @Published public private(set) var hasAccessibility: Bool = Permissions.hasAccessibility
-    /// Names of user apps currently trapped behind CanvasWindow on the parked physical monitor when Accessibility isn't granted.
+    /// Names of user apps currently trapped behind CanvasWindow on the parked physical monitor when Accessibility isn't granted
+    /// or automatic window migration is disabled.
     @Published public private(set) var strandedWindowApps: [String] = []
+    /// Transient operation error (e.g. infeasible layout selected while another split remains active).
+    @Published public private(set) var lastOperationError: String?
     @Published public var config: VSplitConfig
 
     /// Optional factory provided by the UI layer to install a SwiftUI stats overlay on the CanvasWindow.
@@ -92,17 +95,31 @@ public final class SplitManager: ObservableObject {
     /// aborting mid-activation always restores the previous display's origin cleanly.
     private var trackedPhysicalID: CGDirectDisplayID?
     private var trackedPhysicalUUID: String?
+    /// Tracks which physical monitor UUID has actually completed initial Space evacuation in the current split session.
+    private var evacuatedPhysicalUUID: String?
 
     private var generation: UInt64 = 0
+    /// Incremented whenever the capture/compositor pipeline starts or stops, isolating callbacks across pipeline restarts.
+    private var pipelineToken: UInt64 = 0
     private var suppressReconfigUntil: Date = .distantPast
     private var reconfigDebounce: DispatchWorkItem?
+    private var suppressedReconfigWork: DispatchWorkItem?
+    private var pendingSuppressedReconfig = false
     private var wakeWork: DispatchWorkItem?
+    private var lockPromotionWork: DispatchWorkItem?
+    private var pendingLockPromotion = false
     private var firstFrameWatchdog: DispatchWorkItem?
+    private var firstPresentedFlashed = false
     private var captureRecoveryWork: DispatchWorkItem?
     private var pendingStoppedPanes: Set<Int> = []
+    private var paneFailureCounts: [Int: Int] = [:]
     private var lastCaptureErrorWindowStart: Date = .distantPast
     private var captureRetryCount = 0
+    private var pendingStallRecovery = false
+    private var stallRecoveryAttempts = 0
+    private var stallCooldownWork: DispatchWorkItem?
     private static let maxCaptureRetries = 4
+    private static let maxConsecutivePaneFailures = 4
 
     // System pause states (lock screen, screen saver, Fast User Switching, system/display sleep).
     private var sleeping = false
@@ -122,6 +139,10 @@ public final class SplitManager: ObservableObject {
     private var appObservers: [NSObjectProtocol] = []
     private var permissionTimer: Timer?
     private var activeMonitorTimer: Timer?
+    private var missionControlKeyMonitor: Any?
+    private let auditQueue = DispatchQueue(label: "dev.vsplit.audit", qos: .utility)
+    private var auditInFlight = false
+    private var missionControlHoldUntil: Date = .distantPast
     private var lastMissionControlActive = false
     private var lastStallRecoveryAt: Date = .distantPast
     private var isShutDown = false
@@ -170,15 +191,24 @@ public final class SplitManager: ObservableObject {
         guard !isShutDown else { return }
         isShutDown = true
         reconfigDebounce?.cancel()
+        suppressedReconfigWork?.cancel()
         wakeWork?.cancel()
+        lockPromotionWork?.cancel()
         firstFrameWatchdog?.cancel()
         captureRecoveryWork?.cancel()
         captureRecoveryWork = nil
+        stallCooldownWork?.cancel()
+        stallCooldownWork = nil
         pendingStoppedPanes.removeAll()
+        WindowGather.cancelPendingMigrations()
         permissionTimer?.invalidate()
         permissionTimer = nil
         activeMonitorTimer?.invalidate()
         activeMonitorTimer = nil
+        if let m = missionControlKeyMonitor {
+            NSEvent.removeMonitor(m)
+            missionControlKeyMonitor = nil
+        }
 
         let wnc = NSWorkspace.shared.notificationCenter
         for o in workspaceObservers { wnc.removeObserver(o) }
@@ -283,6 +313,29 @@ public final class SplitManager: ObservableObject {
         activate(display: target, layout: layout, saveProfile: true)
     }
 
+    /// Returns true if `layout` can produce at least 2 valid virtual panes on `display` under the current config.
+    public func isLayoutFeasible(_ layout: SplitLayout, for display: PhysicalDisplay) -> Bool {
+        if !layout.isSplit { return true }
+        let targetCanvasPxW = config.matchNativePanelPixels
+            ? min(display.pixelWidth, display.nativePixelWidth)
+            : display.pixelWidth
+        let targetCanvasPxH = config.matchNativePanelPixels
+            ? min(display.pixelHeight, display.nativePixelHeight)
+            : display.pixelHeight
+        let effectiveHz = config.virtualRefreshCap.maxHz.map { min(display.refreshRate, $0) } ?? display.refreshRate
+        let specs = SplitPlanner.plan(
+            pointWidth: display.pointWidth,
+            pointHeight: display.pointHeight,
+            canvasPixelWidth: targetCanvasPxW,
+            canvasPixelHeight: targetCanvasPxH,
+            scale: display.backingScale,
+            refreshRate: effectiveHz,
+            physicalSizeMM: display.sizeInMillimeters,
+            layout: layout
+        )
+        return specs.count >= 2
+    }
+
     /// Activates virtual-display splitting on `display` with `layout`.
     /// Pass `force: true` when recovering from dead virtual displays or display mode changes.
     /// Pass `modeChanged: true` when the user intentionally changed the physical monitor's resolution/refresh rate.
@@ -301,6 +354,9 @@ public final class SplitManager: ObservableObject {
         hasScreenRecording = Permissions.hasScreenRecording
         if !hasScreenRecording {
             Log.warn("activate: Screen Recording permission not granted")
+            if state.isActive || state.isActivating || trackedPhysicalID != nil {
+                deactivate(restoreOrigin: true, clearStandby: true)
+            }
             Permissions.requestScreenRecording()
             updatePermissionWatcher()
             state = .needsScreenRecording
@@ -319,6 +375,7 @@ public final class SplitManager: ObservableObject {
            info.physical.backingScale == display.backingScale,
            abs(info.physical.refreshRate - display.refreshRate) < 1.0,
            info.layout == layout {
+            lastOperationError = nil
             Log.info("activate: already active on '\(display.name)' with \(layout.shortTitle)")
             return
         }
@@ -329,6 +386,7 @@ public final class SplitManager: ObservableObject {
         let targetCanvasPxH = config.matchNativePanelPixels
             ? min(display.pixelHeight, display.nativePixelHeight)
             : display.pixelHeight
+        let effectiveVirtualHz = config.virtualRefreshCap.maxHz.map { min(display.refreshRate, $0) } ?? display.refreshRate
 
         // Validate layout feasibility BEFORE tearing down any existing session or persisting the profile.
         let specs = SplitPlanner.plan(
@@ -337,14 +395,21 @@ public final class SplitManager: ObservableObject {
             canvasPixelWidth: targetCanvasPxW,
             canvasPixelHeight: targetCanvasPxH,
             scale: display.backingScale,
-            refreshRate: display.refreshRate,
+            refreshRate: effectiveVirtualHz,
             physicalSizeMM: display.sizeInMillimeters,
             layout: layout
         )
         guard specs.count >= 2 else {
-            state = .error("Display \(display.name) is too small for \(layout.shortTitle).")
+            let msg = "Display \(display.name) is too small for \(layout.shortTitle)."
+            if state.isActive || state.isActivating {
+                // Keep the running session fully operational and surface a transient error banner instead.
+                lastOperationError = msg
+            } else {
+                state = .error(msg)
+            }
             return
         }
+        lastOperationError = nil
 
         // If switching to a DIFFERENT physical display while one is already split, restore the previous display first.
         if let prevID = trackedPhysicalID, let prevUUID = trackedPhysicalUUID, prevUUID != display.uuid {
@@ -354,27 +419,23 @@ public final class SplitManager: ObservableObject {
             topology.restorePhysicalOrigin(displayID: prevID)
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
+            evacuatedPhysicalUUID = nil
         }
 
-        if saveProfile {
-            config.profiles[display.uuid] = DisplayProfile(
-                displayName: display.name,
-                autoSplit: true,
-                layout: layout
-            )
-            config.save()
-        }
-
-        // Evacuate pre-existing Spaces/Full-Screen apps from `display` onto V0 when transitioning from unsplit -> split.
-        let shouldEvacuateSpaces = (trackedPhysicalUUID != display.uuid && simulatedPhysicalID != display.displayID)
+        // Evacuate pre-existing Spaces/Full-Screen apps from `display` onto V0 whenever this monitor has not
+        // yet completed initial Space evacuation in the current split session.
+        let shouldEvacuateSpaces = (evacuatedPhysicalUUID != display.uuid && simulatedPhysicalID != display.displayID)
 
         generation &+= 1
         let gen = generation
         captureRetryCount = 0
+        paneFailureCounts.removeAll()
+        pendingStallRecovery = false
+        stallRecoveryAttempts = 0
         trackedPhysicalID = display.displayID
         trackedPhysicalUUID = display.uuid
         state = .activating(displayUUID: display.uuid, displayName: display.name, layout: layout)
-        Log.info("activating \(layout.shortTitle) on '\(display.name)' (id=\(display.displayID) \(display.resolutionSummary))")
+        Log.info("activating \(layout.shortTitle) on '\(display.name)' (id=\(display.displayID) \(display.resolutionSummary) virtHz=\(Int(effectiveVirtualHz.rounded())))")
 
         stopCaptureAndCanvas()
 
@@ -394,7 +455,7 @@ public final class SplitManager: ObservableObject {
         let physCS = CGDisplayCopyColorSpace(display.displayID)
         let useWideGamut = config.tenBitColor || physCS.isWideGamutRGB
 
-        guard let created = virtualDisplays.create(
+        guard virtualDisplays.create(
             specs: specs,
             wideGamut: useWideGamut,
             onTerminated: { [weak self] terminatedID in
@@ -402,9 +463,13 @@ public final class SplitManager: ObservableObject {
                     self?.handleVirtualDisplayTerminated(terminatedID, expectedGen: gen)
                 }
             }
-        ) else {
+        ) != nil else {
+            // Roll back cleanly so any previous parked monitor is restored instead of stranded.
+            virtualDisplays.destroyAll()
+            topology.restorePhysicalOrigin(displayID: display.displayID)
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
+            evacuatedPhysicalUUID = nil
             state = .error("Could not create virtual displays.")
             return
         }
@@ -415,7 +480,7 @@ public final class SplitManager: ObservableObject {
                     display: display,
                     layout: layout,
                     specs: specs,
-                    virtuals: created,
+                    saveProfile: saveProfile,
                     shouldEvacuateSpaces: shouldEvacuateSpaces,
                     gen: gen
                 )
@@ -429,7 +494,13 @@ public final class SplitManager: ObservableObject {
         generation &+= 1
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = nil
+        lockPromotionWork?.cancel()
+        lockPromotionWork = nil
+        pendingLockPromotion = false
         captureRetryCount = 0
+        pendingStallRecovery = false
+        stallRecoveryAttempts = 0
+        lastOperationError = nil
         suppressReconfigUntil = Date().addingTimeInterval(1.5)
 
         stopCaptureAndCanvas()
@@ -437,10 +508,11 @@ public final class SplitManager: ObservableObject {
         // the physical display with V0 at (0, 0).
         virtualDisplays.destroyAll()
         if restoreOrigin, let pid = prevPhysicalID {
-            topology.restorePhysicalOrigin(displayID: pid)
+            topology.restorePhysicalOrigin(displayID: pid, forceClear: true)
         }
         trackedPhysicalID = nil
         trackedPhysicalUUID = nil
+        evacuatedPhysicalUUID = nil
         strandedWindowApps = []
         stats = .empty
 
@@ -471,10 +543,12 @@ public final class SplitManager: ObservableObject {
         Log.info("realign: re-enforcing topology and canvas for '\(info.physical.name)' (restartCapture=\(restartCapture))")
         suppressReconfigUntil = Date().addingTimeInterval(1.5)
         for vd in vds { vd.selectBestMode() }
-        topology.applySplitArrangement(physical: info.physical, virtuals: vds)
+        if !topology.applySplitArrangement(physical: info.physical, virtuals: vds) {
+            Log.warn("realign: topology arrangement returned failure for '\(info.physical.name)'")
+        }
         if restartCapture {
             captureRetryCount = 0
-            restartPipelineForActiveSession(info)
+            _ = restartPipelineForActiveSession(info)
         } else {
             canvasWindow?.syncToPhysicalScreen()
             cursorGuard.refreshBounds()
@@ -534,14 +608,15 @@ public final class SplitManager: ObservableObject {
             updateCanvasOverlayAttachment()
         }
         if (old.matchNativePanelPixels != config.matchNativePanelPixels
-            || old.tenBitColor != config.tenBitColor),
+            || old.tenBitColor != config.tenBitColor
+            || old.virtualRefreshCap != config.virtualRefreshCap),
            case .active(let info) = state, !isSystemPaused {
-            // Rebuilding virtual displays ensures native pixel cap and wide-gamut Display P3 primaries update cleanly.
+            // Rebuilding virtual displays ensures native pixel cap, refresh cap, and wide-gamut Display P3 primaries update cleanly.
             activate(display: info.physical, layout: info.layout, saveProfile: false, force: true)
         } else if (old.lowLatencyCursor != config.lowLatencyCursor
             || old.directColorScanout != config.directColorScanout),
            case .active(let info) = state, !isSystemPaused {
-            restartPipelineForActiveSession(info)
+            _ = restartPipelineForActiveSession(info)
         }
     }
 
@@ -555,17 +630,30 @@ public final class SplitManager: ObservableObject {
         display: PhysicalDisplay,
         layout: SplitLayout,
         specs: [SplitPaneSpec],
-        virtuals: [VirtualDisplay],
+        saveProfile: Bool,
         shouldEvacuateSpaces: Bool,
         gen: UInt64
     ) {
         guard gen == generation else { return }
+        let virtuals = virtualDisplays.displays
+        guard virtuals.count == specs.count else { return }
+        guard !isSystemPaused else {
+            Log.info("finishActivation: system paused mid-activation; deferring cleanly to standby")
+            virtualDisplays.destroyAll()
+            topology.restorePhysicalOrigin(displayID: display.displayID)
+            trackedPhysicalID = nil
+            trackedPhysicalUUID = nil
+            evacuatedPhysicalUUID = nil
+            state = .standby(displayUUID: display.uuid, displayName: display.name, layout: layout)
+            return
+        }
 
         guard CGDisplayIsOnline(display.displayID) != 0 else {
             Log.warn("finishActivation: physical display \(display.displayID) vanished during startup")
             virtualDisplays.destroyAll()
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
+            evacuatedPhysicalUUID = nil
             state = .standby(displayUUID: display.uuid, displayName: display.name, layout: layout)
             return
         }
@@ -585,7 +673,7 @@ public final class SplitManager: ObservableObject {
                             display: display,
                             layout: layout,
                             specs: specs,
-                            virtuals: virtuals,
+                            saveProfile: saveProfile,
                             gen: gen
                         )
                     }
@@ -598,7 +686,7 @@ public final class SplitManager: ObservableObject {
             display: display,
             layout: layout,
             specs: specs,
-            virtuals: virtuals,
+            saveProfile: saveProfile,
             gen: gen
         )
     }
@@ -607,16 +695,29 @@ public final class SplitManager: ObservableObject {
         display: PhysicalDisplay,
         layout: SplitLayout,
         specs: [SplitPaneSpec],
-        virtuals: [VirtualDisplay],
+        saveProfile: Bool,
         gen: UInt64
     ) {
         guard gen == generation else { return }
+        let virtuals = virtualDisplays.displays
+        guard virtuals.count == specs.count else { return }
+        guard !isSystemPaused else {
+            Log.info("completeActivation: system paused mid-evacuation; restoring physical display cleanly")
+            virtualDisplays.destroyAll()
+            topology.restorePhysicalOrigin(displayID: display.displayID)
+            trackedPhysicalID = nil
+            trackedPhysicalUUID = nil
+            evacuatedPhysicalUUID = nil
+            state = .standby(displayUUID: display.uuid, displayName: display.name, layout: layout)
+            return
+        }
 
         guard CGDisplayIsOnline(display.displayID) != 0 else {
             Log.warn("completeActivation: physical display \(display.displayID) vanished during startup")
             virtualDisplays.destroyAll()
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
+            evacuatedPhysicalUUID = nil
             state = .standby(displayUUID: display.uuid, displayName: display.name, layout: layout)
             return
         }
@@ -628,6 +729,7 @@ public final class SplitManager: ObservableObject {
             topology.restorePhysicalOrigin(displayID: display.displayID)
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
+            evacuatedPhysicalUUID = nil
             state = .error("Could not arrange displays for \(display.name).")
             return
         }
@@ -650,11 +752,26 @@ public final class SplitManager: ObservableObject {
             topology.restorePhysicalOrigin(displayID: display.displayID)
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
+            evacuatedPhysicalUUID = nil
             state = .error("Failed to initialize Metal compositor.")
             return
         }
 
+        evacuatedPhysicalUUID = display.uuid
         state = .active(info)
+        lastOperationError = nil
+
+        // Persist profile only after the split is active, preserving any existing autoSplit preference.
+        if saveProfile {
+            let existingAutoSplit = config.profiles[display.uuid]?.autoSplit ?? true
+            config.profiles[display.uuid] = DisplayProfile(
+                displayName: display.name,
+                autoSplit: existingAutoSplit,
+                layout: layout
+            )
+            config.save()
+        }
+
         cursorGuard.start(physicalID: display.displayID, virtualIDs: info.virtualDisplayIDs)
         startActiveMonitorTimer(gen: gen)
 
@@ -731,6 +848,14 @@ public final class SplitManager: ObservableObject {
             layerColorSpace = CGColorSpace(name: canonicalName)
         }
 
+        pipelineToken &+= 1
+        let pipeTok = pipelineToken
+        paneFailureCounts.removeAll()
+        firstPresentedFlashed = false
+        let expectedPaneMask: UInt64 = info.panes.count >= 64
+            ? UInt64.max
+            : ((UInt64(1) << UInt64(info.panes.count)) - 1)
+
         let canvasW = info.panes.map { $0.canvasRectPx.maxX }.max() ?? CGFloat(display.pixelWidth)
         let canvasH = info.panes.map { $0.canvasRectPx.maxY }.max() ?? CGFloat(display.pixelHeight)
 
@@ -749,28 +874,33 @@ public final class SplitManager: ObservableObject {
 
         comp.onStats = { [weak self] newStats in
             Task { @MainActor [weak self] in
-                guard let self, self.generation == gen else { return }
+                guard let self, self.generation == gen, self.pipelineToken == pipeTok else { return }
                 if self.stats != newStats {
                     self.stats = newStats
                 }
             }
         }
-        comp.onFirstFrame = { [weak self] in
+        // Cancel the blackout watchdog ONLY after every pane has actually resolved a texture and presented to screen.
+        comp.onPanesPresented = { [weak self] presentedMask in
             Task { @MainActor [weak self] in
-                guard let self, self.generation == gen else { return }
-                self.firstFrameWatchdog?.cancel()
-                self.firstFrameWatchdog = nil
-                self.captureRetryCount = 0
-                self.compositor?.triggerSeamFlash()
+                guard let self, self.generation == gen, self.pipelineToken == pipeTok else { return }
+                self.pendingStallRecovery = false
+                self.stallRecoveryAttempts = 0
+                if !self.firstPresentedFlashed && presentedMask != 0 {
+                    self.firstPresentedFlashed = true
+                    self.compositor?.triggerSeamFlash()
+                }
+                if (presentedMask & expectedPaneMask) == expectedPaneMask {
+                    self.firstFrameWatchdog?.cancel()
+                    self.firstFrameWatchdog = nil
+                    self.captureRetryCount = 0
+                }
             }
         }
         comp.onPipelineStall = { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.generation == gen, !self.isSystemPaused else { return }
-                guard Date().timeIntervalSince(self.lastStallRecoveryAt) > 5.0 else { return }
-                self.lastStallRecoveryAt = Date()
-                Log.warn("compositor reported repeated drawable timeouts; auto-recovering canvas and capture pipeline")
-                self.realignDisplays(restartCapture: true)
+                guard let self, self.generation == gen, self.pipelineToken == pipeTok, !self.isSystemPaused else { return }
+                self.handlePipelineStall(expectedGen: gen, expectedPipeTok: pipeTok)
             }
         }
         self.compositor = comp
@@ -781,15 +911,16 @@ public final class SplitManager: ObservableObject {
         window.syncToPhysicalScreen()
         comp.clearToBlack()
 
-        // First-frame watchdog: prevents ever trapping a clamshell user behind a blank CanvasWindow if SCK fails.
+        // Presentation-aware blackout watchdog: prevents trapping a clamshell user behind a blank CanvasWindow
+        // if ScreenCaptureKit OR CAMetalLayer fails to present every pane within 7s.
         firstFrameWatchdog?.cancel()
         let watchdog = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.generation == gen, !self.isSystemPaused,
+                guard let self, self.generation == gen, self.pipelineToken == pipeTok, !self.isSystemPaused,
                       case .active(let active) = self.state else { return }
-                Log.error("watchdog: no frames received within 7s on '\(active.physical.name)'; deactivating to prevent blackout")
+                Log.error("watchdog: not all panes presented within 7s on '\(active.physical.name)'; deactivating to prevent blackout")
                 self.deactivate(restoreOrigin: true, clearStandby: true)
-                self.state = .error("Screen capture produced no frames. Check Screen Recording permission in System Settings and restart VSplit.")
+                self.state = .error("Screen capture or Metal presentation stalled on one or more panes. Check Screen Recording permission in System Settings and restart VSplit.")
             }
         }
         firstFrameWatchdog = watchdog
@@ -809,8 +940,16 @@ public final class SplitManager: ObservableObject {
         }
 
         var streams: [PaneCapture] = []
+        let initialThrottle: Double? = lastMissionControlActive ? 60.0 : nil
         for vd in virtuals {
-            let cap = makePaneCapture(vd: vd, comp: comp, canonicalName: canonicalName, gen: gen)
+            let cap = makePaneCapture(
+                vd: vd,
+                comp: comp,
+                canonicalName: canonicalName,
+                gen: gen,
+                pipeTok: pipeTok,
+                initialThrottledFPS: (vd.spec.refreshRate > 61.0) ? initialThrottle : nil
+            )
             cap.start()
             streams.append(cap)
         }
@@ -822,7 +961,9 @@ public final class SplitManager: ObservableObject {
         vd: VirtualDisplay,
         comp: MetalCompositor,
         canonicalName: CFString,
-        gen: UInt64
+        gen: UInt64,
+        pipeTok: UInt64,
+        initialThrottledFPS: Double?
     ) -> PaneCapture {
         let cap = PaneCapture(
             paneIndex: vd.spec.index,
@@ -832,14 +973,24 @@ public final class SplitManager: ObservableObject {
             refreshRate: vd.spec.refreshRate,
             tenBit: config.tenBitColor,
             showsCursor: !config.lowLatencyCursor,
-            colorSpaceName: canonicalName
+            colorSpaceName: canonicalName,
+            initialThrottledFPS: initialThrottledFPS
         )
         cap.onFrame = { [weak comp] index, pb, capturedSec in
             comp?.submitFrame(paneIndex: index, pixelBuffer: pb, capturedSec: capturedSec)
         }
-        cap.onPermissionDenied = { [weak self] in
+        // One-shot callback per PaneCapture instance: zero steady-state main-thread traffic.
+        cap.onFirstCompleteFrame = { [weak self, weak cap] paneIndex in
             Task { @MainActor [weak self] in
-                guard let self, self.generation == gen else { return }
+                guard let self, self.generation == gen, self.pipelineToken == pipeTok else { return }
+                guard let cap, paneIndex >= 0, paneIndex < self.captures.count, self.captures[paneIndex] === cap else { return }
+                self.paneFailureCounts.removeValue(forKey: paneIndex)
+            }
+        }
+        cap.onPermissionDenied = { [weak self, weak cap] in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen, self.pipelineToken == pipeTok else { return }
+                guard let cap, self.captures.contains(where: { $0 === cap }) else { return }
                 Log.warn("Screen Recording denied during capture; deactivating")
                 self.deactivate(restoreOrigin: true, clearStandby: true)
                 self.hasScreenRecording = false
@@ -847,14 +998,105 @@ public final class SplitManager: ObservableObject {
                 self.state = .needsScreenRecording
             }
         }
-        cap.onStopped = { [weak self] paneIndex, err in
+        cap.onStopped = { [weak self, weak cap] paneIndex, err in
             Task { @MainActor [weak self] in
-                guard let self, self.generation == gen, !self.isSystemPaused else { return }
+                guard let self, self.generation == gen, self.pipelineToken == pipeTok, !self.isSystemPaused else { return }
+                // Ignore callbacks from an already-replaced PaneCapture instance.
+                guard let cap, paneIndex >= 0, paneIndex < self.captures.count, self.captures[paneIndex] === cap else { return }
                 Log.warn("pane[\(paneIndex)] capture stopped (\(err?.localizedDescription ?? "timeout")); scheduling surgical recovery")
-                self.scheduleCaptureRecovery(paneIndex: paneIndex, expectedGen: gen)
+                self.scheduleCaptureRecovery(paneIndex: paneIndex, expectedGen: gen, expectedPipeTok: pipeTok)
+            }
+        }
+        cap.onConfigRestoreFailed = { [weak self, weak cap] paneIndex in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen, self.pipelineToken == pipeTok, !self.isSystemPaused else { return }
+                guard let cap, paneIndex >= 0, paneIndex < self.captures.count, self.captures[paneIndex] === cap else { return }
+                Log.warn("pane[\(paneIndex)] native FPS restore failed after retries; scheduling surgical capture replacement")
+                self.scheduleCaptureRecovery(paneIndex: paneIndex, expectedGen: gen, expectedPipeTok: pipeTok)
             }
         }
         return cap
+    }
+
+    /// Persistent, escalating stall recovery:
+    /// - Deferred while Mission Control is active or during cooldown (never silently dropped).
+    /// - Attempt 1: canvas sync + redraw + capture-stream refresh (zero flash).
+    /// - Attempt 2: full Metal compositor + CanvasWindow rebuild (keeping virtual displays alive).
+    /// - Attempt 3+: clean deactivation so a permanently broken CAMetalLayer never traps the user.
+    private func handlePipelineStall(expectedGen: UInt64, expectedPipeTok: UInt64) {
+        guard generation == expectedGen, pipelineToken == expectedPipeTok, !isSystemPaused else { return }
+        if lastMissionControlActive {
+            pendingStallRecovery = true
+            Log.warn("compositor: drawable timeout during Mission Control; deferring recovery until Mission Control ends")
+            return
+        }
+        let elapsed = Date().timeIntervalSince(lastStallRecoveryAt)
+        if elapsed < 6.0 {
+            pendingStallRecovery = true
+            stallCooldownWork?.cancel()
+            let wait = max(0.25, 6.05 - elapsed)
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.pendingStallRecovery else { return }
+                    self.handlePipelineStall(expectedGen: expectedGen, expectedPipeTok: expectedPipeTok)
+                }
+            }
+            stallCooldownWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+            return
+        }
+        pendingStallRecovery = false
+        stallCooldownWork?.cancel()
+        stallCooldownWork = nil
+        lastStallRecoveryAt = Date()
+        stallRecoveryAttempts += 1
+
+        guard case .active(let curInfo) = state else { return }
+        if stallRecoveryAttempts == 1 {
+            Log.warn("compositor: persistent drawable timeout (stage 1/2); refreshing canvas & capture streams")
+            canvasWindow?.syncToPhysicalScreen()
+            compositor?.forceRedraw()
+            restartCaptureStreamsOnly(info: curInfo, gen: expectedGen, pipeTok: expectedPipeTok)
+        } else if stallRecoveryAttempts == 2 {
+            Log.warn("compositor: persistent drawable timeout (stage 2/2); rebuilding Metal compositor & CanvasWindow")
+            _ = restartPipelineForActiveSession(curInfo)
+        } else {
+            Log.error("compositor: drawable stall persisted across rebuild; deactivating cleanly to prevent blackout")
+            deactivate(restoreOrigin: true, clearStandby: true)
+            state = .error("Display compositor stalled repeatedly. Restored your physical display safely.")
+        }
+    }
+
+    private func restartCaptureStreamsOnly(info: ActiveSplitInfo, gen: UInt64, pipeTok: UInt64) {
+        guard generation == gen, pipelineToken == pipeTok, let comp = compositor else { return }
+        let vds = virtualDisplays.displays
+        guard !vds.isEmpty else { return }
+        // Cancel any pending surgical recovery so an obsolete work item cannot stop freshly replaced streams.
+        captureRecoveryWork?.cancel()
+        captureRecoveryWork = nil
+        pendingStoppedPanes.removeAll()
+        comp.invalidateSurfaceCache()
+
+        let physCS = CGDisplayCopyColorSpace(info.physical.displayID)
+        let canonicalName: CFString = (config.tenBitColor || physCS.isWideGamutRGB)
+            ? CGColorSpace.displayP3
+            : CGColorSpace.sRGB
+        let throttle: Double? = lastMissionControlActive ? 60.0 : nil
+        for cap in captures { cap.stop() }
+        var fresh: [PaneCapture] = []
+        for vd in vds {
+            let cap = makePaneCapture(
+                vd: vd,
+                comp: comp,
+                canonicalName: canonicalName,
+                gen: gen,
+                pipeTok: pipeTok,
+                initialThrottledFPS: (vd.spec.refreshRate > 61.0) ? throttle : nil
+            )
+            cap.start()
+            fresh.append(cap)
+        }
+        captures = fresh
     }
 
     private func updateCanvasOverlayAttachment() {
@@ -868,13 +1110,23 @@ public final class SplitManager: ObservableObject {
     }
 
     private func stopCaptureAndCanvas() {
+        pipelineToken &+= 1
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = nil
         captureRecoveryWork?.cancel()
         captureRecoveryWork = nil
+        stallCooldownWork?.cancel()
+        stallCooldownWork = nil
         pendingStoppedPanes.removeAll()
+        paneFailureCounts.removeAll()
+        WindowGather.cancelPendingMigrations()
         activeMonitorTimer?.invalidate()
         activeMonitorTimer = nil
+        if let m = missionControlKeyMonitor {
+            NSEvent.removeMonitor(m)
+            missionControlKeyMonitor = nil
+        }
+        missionControlHoldUntil = .distantPast
         lastMissionControlActive = false
         cursorGuard.stop()
         cursorOverlay.stop()
@@ -887,55 +1139,136 @@ public final class SplitManager: ObservableObject {
         canvasWindow = nil
     }
 
-    private func restartPipelineForActiveSession(_ info: ActiveSplitInfo) {
+    @discardableResult
+    private func restartPipelineForActiveSession(_ info: ActiveSplitInfo) -> Bool {
         let gen = generation
         stopCaptureAndCanvas()
-        guard !virtualDisplays.displays.isEmpty else { return }
-        if startCaptureAndCanvas(info: info, virtuals: virtualDisplays.displays, gen: gen) {
-            cursorGuard.start(physicalID: info.physical.displayID, virtualIDs: info.virtualDisplayIDs)
-            startActiveMonitorTimer(gen: gen)
+        guard !virtualDisplays.displays.isEmpty,
+              startCaptureAndCanvas(info: info, virtuals: virtualDisplays.displays, gen: gen) else {
+            Log.error("restartPipeline: failed to recreate Metal compositor/canvas for '\(info.physical.name)'; rolling back cleanly")
+            virtualDisplays.destroyAll()
+            topology.restorePhysicalOrigin(displayID: info.physical.displayID, forceClear: true)
+            trackedPhysicalID = nil
+            trackedPhysicalUUID = nil
+            evacuatedPhysicalUUID = nil
+            strandedWindowApps = []
+            stats = .empty
+            state = .error("Failed to restart split rendering on \(info.physical.name). Physical display restored.")
+            return false
         }
+        cursorGuard.start(physicalID: info.physical.displayID, virtualIDs: info.virtualDisplayIDs)
+        startActiveMonitorTimer(gen: gen)
+        return true
     }
 
     // MARK: - Continuous Stranded-Window & Mission Control Guard
 
     private func startActiveMonitorTimer(gen: UInt64) {
         activeMonitorTimer?.invalidate()
+        if let m = missionControlKeyMonitor {
+            NSEvent.removeMonitor(m)
+            missionControlKeyMonitor = nil
+        }
+        missionControlHoldUntil = .distantPast
         lastMissionControlActive = false
+        let pipeTok = pipelineToken
+
+        // Early Mission Control & Space-switch key hint (where delivered by macOS): throttles SCStream + Metal
+        // to 60 fps during the transition animation (standard F3 = 99, Apple MC key = 160, Ctrl+Up/Down/Left/Right).
+        missionControlKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let code = event.keyCode
+            let ctrl = event.modifierFlags.contains(.control)
+            let isMissionControlKey = (code == 99 || code == 160) // F3 / Mission Control key
+                || (ctrl && (code == 126 || code == 125)) // Ctrl+Up / Ctrl+Down
+            let isSpaceSwitchKey = ctrl && (code == 123 || code == 124) // Ctrl+Left / Ctrl+Right
+            if isMissionControlKey {
+                Task { @MainActor [weak self] in
+                    self?.engageMissionControlThrottle(holdSeconds: 0.85, reason: "shortcut")
+                }
+            } else if isSpaceSwitchKey {
+                Task { @MainActor [weak self] in
+                    self?.engageMissionControlThrottle(holdSeconds: 0.45, reason: "space-switch")
+                }
+            }
+        }
+
         let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.runActiveMonitorTick(expectedGen: gen)
+                self?.runActiveMonitorTick(expectedGen: gen, expectedPipeTok: pipeTok)
             }
         }
         RunLoop.main.add(t, forMode: .common)
         activeMonitorTimer = t
     }
 
-    private func runActiveMonitorTick(expectedGen: UInt64) {
-        guard generation == expectedGen, !isSystemPaused, case .active(let info) = state else { return }
-        let audit = WindowGather.auditPhysicalDisplay(info.physical.displayID)
+    private func engageMissionControlThrottle(holdSeconds: TimeInterval, reason: String) {
+        guard !isSystemPaused, case .active(let info) = state else { return }
+        let newUntil = Date().addingTimeInterval(holdSeconds)
+        if newUntil > missionControlHoldUntil {
+            missionControlHoldUntil = newUntil
+        }
+        applyMissionControlState(active: true, info: info, trigger: reason)
+    }
 
-        // Pace Metal smoothly to VSync while Mission Control / App Exposé is active so non-VSync immediate
-        // presents never contend with Dock's Space-transition compositor animations.
-        compositor?.setTransientVSync(audit.missionControlActive)
-        if lastMissionControlActive && !audit.missionControlActive {
+    private func applyMissionControlState(active: Bool, info: ActiveSplitInfo, trigger: String) {
+        guard active != lastMissionControlActive else { return }
+        lastMissionControlActive = active
+        if active {
+            Log.info("mission control: active (\(trigger)); pacing capture & Metal at 60 fps")
+            WindowGather.cancelPendingMigrations()
+            compositor?.setTransientVSync(true)
+            for cap in captures where cap.refreshRate > 61.0 {
+                cap.setThrottledFPS(60.0)
+            }
+        } else {
+            Log.info("mission control: ended; restoring native \(Int(info.physical.refreshRate.rounded())) Hz")
+            compositor?.setTransientVSync(false)
+            for cap in captures where cap.refreshRate > 61.0 {
+                cap.setThrottledFPS(nil)
+            }
             canvasWindow?.syncToPhysicalScreen()
             cursorGuard.refreshBounds()
             cursorOverlay.refreshBounds()
             compositor?.forceRedraw()
+            if pendingStallRecovery {
+                handlePipelineStall(expectedGen: generation, expectedPipeTok: pipelineToken)
+            }
         }
-        lastMissionControlActive = audit.missionControlActive
+    }
+
+    private func runActiveMonitorTick(expectedGen: UInt64, expectedPipeTok: UInt64) {
+        guard generation == expectedGen, pipelineToken == expectedPipeTok,
+              !isSystemPaused, case .active(let info) = state else { return }
+        guard !auditInFlight else { return }
+        auditInFlight = true
+        let physicalID = info.physical.displayID
+
+        // Execute CGWindowListCopyWindowInfo off @MainActor so WindowServer IPC never stalls UI or cursor updates.
+        auditQueue.async { [weak self] in
+            let audit = WindowGather.auditPhysicalDisplay(physicalID)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.auditInFlight = false
+                guard self.generation == expectedGen, self.pipelineToken == expectedPipeTok,
+                      !self.isSystemPaused, case .active(let curInfo) = self.state else { return }
+                self.handleAuditResult(audit, info: curInfo)
+            }
+        }
+    }
+
+    private func handleAuditResult(_ audit: WindowGather.PhysicalDisplayAudit, info: ActiveSplitInfo) {
+        let effectiveMC = audit.missionControlActive || Date() < missionControlHoldUntil
+        applyMissionControlState(active: effectiveMC, info: info, trigger: "window-audit")
 
         // Don't move windows mid-Mission-Control animation; rescue them as soon as Mission Control exits.
-        guard !audit.missionControlActive else { return }
+        guard !effectiveMC else { return }
 
         if audit.strandedApps.isEmpty {
             if !strandedWindowApps.isEmpty { strandedWindowApps = [] }
             return
         }
 
-        if Permissions.hasAccessibility {
-            if !strandedWindowApps.isEmpty { strandedWindowApps = [] }
+        if config.gatherWindowsOnActivate && Permissions.hasAccessibility {
             let pids = Set(audit.strandedApps.map(\.pid))
             let paneIdx = preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs)
             WindowGather.migrateWindowsAsync(
@@ -944,6 +1277,7 @@ public final class SplitManager: ObservableObject {
                 onlyPIDs: pids,
                 preferredPaneIndex: paneIdx
             )
+            // Keep strandedWindowApps accurate until the next audit confirms rescue succeeded.
         } else {
             let names = audit.strandedApps.map(\.name)
             if strandedWindowApps != names {
@@ -969,7 +1303,7 @@ public final class SplitManager: ObservableObject {
     private func rescueActivatedOrLaunchedApp(pid: pid_t) {
         guard !isSystemPaused, !lastMissionControlActive, case .active(let info) = state else { return }
         guard pid != ProcessInfo.processInfo.processIdentifier else { return }
-        if Permissions.hasAccessibility {
+        if config.gatherWindowsOnActivate && Permissions.hasAccessibility {
             let paneIdx = preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs)
             WindowGather.migrateWindowsAsync(
                 fromPhysical: info.physical.displayID,
@@ -978,18 +1312,28 @@ public final class SplitManager: ObservableObject {
                 preferredPaneIndex: paneIdx
             )
         } else {
-            let audit = WindowGather.auditPhysicalDisplay(info.physical.displayID)
-            let names = audit.strandedApps.map(\.name)
-            if strandedWindowApps != names {
-                strandedWindowApps = names
-            }
+            // Route through the coalesced off-main audit queue instead of blocking @MainActor on WindowServer IPC.
+            runActiveMonitorTick(expectedGen: generation, expectedPipeTok: pipelineToken)
         }
     }
 
     /// Coalesces simultaneous multi-pane SCK stops into a single recovery wave and surgically restarts ONLY
     /// the stopped `PaneCapture`(s) in-place (~80 ms) with zero CanvasWindow/Metal flash.
-    private func scheduleCaptureRecovery(paneIndex: Int, expectedGen: UInt64) {
-        guard !isSystemPaused else { return }
+    /// Per-pane failure counters only reset once that specific pane delivers a real frame.
+    private func scheduleCaptureRecovery(paneIndex: Int, expectedGen: UInt64, expectedPipeTok: UInt64) {
+        guard generation == expectedGen, pipelineToken == expectedPipeTok, !isSystemPaused else { return }
+        let consecutive = (paneFailureCounts[paneIndex] ?? 0) + 1
+        paneFailureCounts[paneIndex] = consecutive
+        if consecutive > Self.maxConsecutivePaneFailures {
+            pendingStoppedPanes.removeAll()
+            captureRecoveryWork?.cancel()
+            captureRecoveryWork = nil
+            Log.error("pane[\(paneIndex)] failed \(consecutive) consecutive times without producing a frame; deactivating cleanly")
+            deactivate(restoreOrigin: true, clearStandby: true)
+            state = .error("Screen capture stopped repeatedly on pane \(paneIndex + 1). Re-enable split or check Screen Recording permission.")
+            return
+        }
+
         pendingStoppedPanes.insert(paneIndex)
         guard captureRecoveryWork == nil else { return }
 
@@ -1011,11 +1355,12 @@ public final class SplitManager: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // Validate generation AND pipelineToken BEFORE mutating any shared recovery state.
+                guard self.generation == expectedGen, self.pipelineToken == expectedPipeTok, !self.isSystemPaused,
+                      case .active(let info) = self.state else { return }
                 self.captureRecoveryWork = nil
                 let stoppedIndices = self.pendingStoppedPanes
                 self.pendingStoppedPanes.removeAll()
-                guard self.generation == expectedGen, !self.isSystemPaused,
-                      case .active(let info) = self.state else { return }
                 guard CGDisplayIsOnline(info.physical.displayID) != 0 else {
                     self.handleTargetPhysicalUnplugged(info: info)
                     return
@@ -1029,11 +1374,20 @@ public final class SplitManager: ObservableObject {
                     ? CGColorSpace.displayP3
                     : CGColorSpace.sRGB
                 let vds = self.virtualDisplays.displays
+                let activeThrottle: Double? = self.lastMissionControlActive ? 60.0 : nil
                 var restarted = 0
+                comp.invalidateSurfaceCache()
                 for idx in stoppedIndices.sorted() {
                     guard idx >= 0, idx < self.captures.count, idx < vds.count else { continue }
                     self.captures[idx].stop()
-                    let replacement = self.makePaneCapture(vd: vds[idx], comp: comp, canonicalName: canonicalName, gen: expectedGen)
+                    let replacement = self.makePaneCapture(
+                        vd: vds[idx],
+                        comp: comp,
+                        canonicalName: canonicalName,
+                        gen: expectedGen,
+                        pipeTok: expectedPipeTok,
+                        initialThrottledFPS: (vds[idx].spec.refreshRate > 61.0) ? activeThrottle : nil
+                    )
                     self.captures[idx] = replacement
                     replacement.start()
                     restarted += 1
@@ -1188,9 +1542,6 @@ public final class SplitManager: ObservableObject {
                     self.canvasWindow?.syncToPhysicalScreen()
                     self.cursorGuard.refreshBounds()
                     self.cursorOverlay.refreshBounds()
-                    if Date() >= self.suppressReconfigUntil {
-                        self.verifyAndRepairVirtualOrder(reason: "screen parameters change")
-                    }
                 }
             }
         )
@@ -1213,19 +1564,39 @@ public final class SplitManager: ObservableObject {
             return
         }
 
+        let relevant: CGDisplayChangeSummaryFlags = [
+            .addFlag, .removeFlag, .enabledFlag, .disabledFlag, .setModeFlag, .movedFlag
+        ]
+        guard !flags.isDisjoint(with: relevant) else { return }
+
         if Date() < suppressReconfigUntil {
             if case .active = state, !isSystemPaused {
                 canvasWindow?.syncToPhysicalScreen()
                 cursorGuard.refreshBounds()
                 cursorOverlay.refreshBounds()
             }
+            // Never lose a fast physical plug-in/removal during suppression (e.g. unplug -> reconnect within 1.5s).
+            let hotplugFlags: CGDisplayChangeSummaryFlags = [.addFlag, .removeFlag, .enabledFlag, .disabledFlag]
+            if !flags.isDisjoint(with: hotplugFlags) && !DisplayEnumerator.isVSplitVirtual(displayID) {
+                pendingSuppressedReconfig = true
+                suppressedReconfigWork?.cancel()
+                let wait = max(0.15, suppressReconfigUntil.timeIntervalSinceNow + 0.15)
+                let work = DispatchWorkItem { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.pendingSuppressedReconfig else { return }
+                        self.pendingSuppressedReconfig = false
+                        self.processSettledDisplayChange()
+                    }
+                }
+                suppressedReconfigWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+            }
             return
         }
 
-        let relevant: CGDisplayChangeSummaryFlags = [
-            .addFlag, .removeFlag, .enabledFlag, .disabledFlag, .setModeFlag, .movedFlag
-        ]
-        guard !flags.isDisjoint(with: relevant) else { return }
+        pendingSuppressedReconfig = false
+        suppressedReconfigWork?.cancel()
+        suppressedReconfigWork = nil
 
         reconfigDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -1302,26 +1673,52 @@ public final class SplitManager: ObservableObject {
         guard case .active(let info) = state else { return }
         Log.info("pausing split for \(reason.rawValue)")
 
-        // Stop capture streams, stop CursorGuard/CursorOverlay/monitor, and hide CanvasWindow so macOS Lock Screen,
-        // Touch ID, Fast User Switching, and Screen Saver operate natively on the physical display with 0% GPU overhead.
-        activeMonitorTimer?.invalidate()
-        activeMonitorTimer = nil
-        lastMissionControlActive = false
-        cursorGuard.stop()
-        cursorOverlay.stop()
-        for cap in captures { cap.stop() }
-        captures.removeAll()
-        canvasWindow?.orderOut(nil)
+        // Stop capture streams, Metal compositor (releasing cached IOSurfaces & stats timer), CursorGuard/CursorOverlay,
+        // pending AX migrations, and detach CanvasWindow while preserving virtual displays and active session state.
+        stopCaptureAndCanvas()
 
         // During Lock Screen or Fast User Switching, temporarily promote the physical monitor to (0,0) if a
         // virtual display was primary so loginwindow displays the password prompt on the physical monitor.
+        // If the display is currently asleep, record `pendingLockPromotion` so we retry as soon as it wakes while locked.
         if reason == .screenLock || reason == .sessionResign {
-            suppressReconfigUntil = Date().addingTimeInterval(2.0)
-            topology.promotePhysicalForLockIfNeeded(
-                physicalID: info.physical.displayID,
-                virtuals: virtualDisplays.displays
-            )
+            if !displayAsleep && !sleeping {
+                suppressReconfigUntil = Date().addingTimeInterval(2.0)
+                let promoted = topology.promotePhysicalForLockIfNeeded(
+                    physicalID: info.physical.displayID,
+                    virtuals: virtualDisplays.displays
+                )
+                pendingLockPromotion = !promoted
+            } else {
+                pendingLockPromotion = true
+            }
         }
+    }
+
+    private func attemptDeferredLockPromotion(attemptsRemaining: Int) {
+        guard screenLocked || sessionInactive,
+              pendingLockPromotion,
+              !sleeping,
+              !displayAsleep,
+              case .active(let info) = state else {
+            return
+        }
+        suppressReconfigUntil = Date().addingTimeInterval(2.0)
+        if topology.promotePhysicalForLockIfNeeded(
+            physicalID: info.physical.displayID,
+            virtuals: virtualDisplays.displays
+        ) {
+            pendingLockPromotion = false
+            return
+        }
+        guard attemptsRemaining > 1 else { return }
+        lockPromotionWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.attemptDeferredLockPromotion(attemptsRemaining: attemptsRemaining - 1)
+            }
+        }
+        lockPromotionWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
     private func handleResumeEvent(_ reason: ResumeReason) {
@@ -1335,14 +1732,25 @@ public final class SplitManager: ObservableObject {
             screenLocked = false
             screenSaverActive = false
             displayAsleep = false
+            pendingLockPromotion = false
+            lockPromotionWork?.cancel()
+            lockPromotionWork = nil
         case .screenSaverStop:
             screenSaverActive = false
         case .sessionActive:
             sessionInactive = false
+            pendingLockPromotion = false
+            lockPromotionWork?.cancel()
+            lockPromotionWork = nil
         }
 
-        guard !isSystemPaused else {
+        if isSystemPaused {
             Log.info("resume event (\(reason.rawValue)) received, still paused (sleep=\(sleeping) dispSleep=\(displayAsleep) lock=\(screenLocked) saver=\(screenSaverActive) fus=\(sessionInactive))")
+            // Sleep -> Lock -> Display Wake while still locked: promote physical monitor now that it is awake so
+            // loginwindow's password prompt appears on the physical monitor instead of a hidden virtual display.
+            if (reason == .displayWake || reason == .systemWake) && (screenLocked || sessionInactive) && pendingLockPromotion {
+                attemptDeferredLockPromotion(attemptsRemaining: 3)
+            }
             return
         }
 
@@ -1400,7 +1808,7 @@ public final class SplitManager: ObservableObject {
                     topology.applySplitArrangement(physical: updated, virtuals: virtualDisplays.displays)
                 }
                 captureRetryCount = 0
-                restartPipelineForActiveSession(info)
+                guard restartPipelineForActiveSession(info) else { return }
                 let expectedGen = generation
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     guard let self, self.generation == expectedGen, !self.isSystemPaused, case .active = self.state else { return }
@@ -1436,8 +1844,7 @@ public final class SplitManager: ObservableObject {
                     }
                     if ax != self.hasAccessibility {
                         self.hasAccessibility = ax
-                        if ax, case .active = self.state {
-                            self.strandedWindowApps = []
+                        if ax, self.config.gatherWindowsOnActivate, case .active = self.state {
                             self.gatherWindows()
                         }
                     }

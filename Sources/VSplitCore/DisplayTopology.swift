@@ -9,6 +9,9 @@ public enum TopologyPlanner {
     public struct Arrangement: Equatable, Sendable {
         public let virtualOrigins: [CGPoint]
         public let parkedPhysicalOrigin: CGPoint
+        /// Non-overlapping origins matching `otherDisplayFrames` in order (unchanged unless an other display
+        /// collided with the virtual displays while V0 had to anchor `(0, 0)`).
+        public let adjustedOtherOrigins: [CGPoint]
     }
 
     /// Returns true if two axis-aligned rects overlap OR share a positive-length edge segment.
@@ -24,24 +27,25 @@ public enum TopologyPlanner {
 
     /// Places 1D or 2D `virtualLocalFrames` (each pane's `canvasRectPt` relative to `(0, 0)`) starting at
     /// `physicalFrame.origin` (or `(0, 0)` when no other display occupies the primary origin, such as clamshell mode),
-    /// and parks the physical monitor touching only a corner (zero shared edge).
+    /// guarantees at least one display sits at `(0, 0)` with zero overlaps, and parks the physical monitor touching
+    /// only a corner (zero shared edge).
     public static func planArrangement(
         physicalFrame: CGRect,
         virtualLocalFrames: [CGRect],
         otherDisplayFrames: [CGRect]
     ) -> Arrangement {
-        let hasOtherPrimary = otherDisplayFrames.contains { abs($0.minX) < 1.0 && abs($0.minY) < 1.0 }
-        var startOrigin = hasOtherPrimary ? physicalFrame.origin : .zero
+        let primaryOther = otherDisplayFrames.first { abs($0.minX) < 1.0 && abs($0.minY) < 1.0 }
+        var startOrigin = (primaryOther != nil) ? physicalFrame.origin : .zero
 
-        // Avoid placing virtual displays on top of another active display (e.g. MacBook lid opened after
-        // activating in clamshell mode where savedPhysicalOrigin was (0, 0) and built-in also claims (0, 0)).
+        // If another display already occupies (0, 0) and collides with the proposed virtual displays
+        // (e.g. clamshell savedPhysicalOrigin == (0,0) -> lid open with built-in primary at (0,0)),
+        // place the virtual displays cleanly centered directly above the built-in primary screen.
         let proposedUnion = CGRect(origin: startOrigin, size: physicalFrame.size)
-        if otherDisplayFrames.contains(where: { $0.intersects(proposedUnion) }),
-           let primaryOther = otherDisplayFrames.first(where: { abs($0.minX) < 1.0 && abs($0.minY) < 1.0 }) {
-            // Place the ultrawide's virtual displays centered cleanly directly above the built-in primary screen.
+        if let primaryOther, otherDisplayFrames.contains(where: { $0.intersects(proposedUnion) }) {
+            let otherUnion = otherDisplayFrames.reduce(CGRect.null) { $0.union($1) }
             startOrigin = CGPoint(
                 x: (primaryOther.midX - physicalFrame.width / 2.0).rounded(),
-                y: (primaryOther.minY - physicalFrame.height).rounded()
+                y: (otherUnion.minY - physicalFrame.height).rounded()
             )
         }
 
@@ -52,9 +56,21 @@ public enum TopologyPlanner {
             virtualOrigins.append(origin)
             virtualFrames.append(CGRect(origin: origin, size: local.size))
         }
-
-        let occupied = otherDisplayFrames + virtualFrames
         let virtualUnion = virtualFrames.reduce(CGRect.null) { $0.union($1) }
+
+        // If NO other display occupies (0, 0), V0 anchors (0, 0). Any other display that overlaps `virtualUnion`
+        // (or another stationary display) is placed cleanly without colliding against ANY occupied display.
+        let adjustedOtherOrigins: [CGPoint]
+        let adjustedOtherFrames: [CGRect]
+        if primaryOther == nil {
+            adjustedOtherOrigins = resolveNonOverlappingOrigins(anchorRect: virtualUnion, others: otherDisplayFrames)
+            adjustedOtherFrames = zip(adjustedOtherOrigins, otherDisplayFrames).map { CGRect(origin: $0, size: $1.size) }
+        } else {
+            adjustedOtherOrigins = otherDisplayFrames.map { CGPoint(x: $0.minX.rounded(), y: $0.minY.rounded()) }
+            adjustedOtherFrames = zip(adjustedOtherOrigins, otherDisplayFrames).map { CGRect(origin: $0, size: $1.size) }
+        }
+
+        let occupied = adjustedOtherFrames + virtualFrames
         let allUnion = occupied.reduce(CGRect.null) { $0.union($1) }
         let pSize = physicalFrame.size
 
@@ -80,7 +96,8 @@ public enum TopologyPlanner {
 
         return Arrangement(
             virtualOrigins: virtualOrigins,
-            parkedPhysicalOrigin: CGPoint(x: parked.x.rounded(), y: parked.y.rounded())
+            parkedPhysicalOrigin: CGPoint(x: parked.x.rounded(), y: parked.y.rounded()),
+            adjustedOtherOrigins: adjustedOtherOrigins
         )
     }
 
@@ -101,6 +118,68 @@ public enum TopologyPlanner {
             virtualLocalFrames: localFrames,
             otherDisplayFrames: otherDisplayFrames
         )
+    }
+
+    /// Resolves pairwise non-overlapping origins for `others` around a fixed `anchorRect`.
+    /// Reserves all stationary displays (that do not collide with `anchorRect` or earlier stationary displays)
+    /// FIRST, then places each displaced display against the full occupied set so two displays can never collide.
+    public static func resolveNonOverlappingOrigins(
+        anchorRect: CGRect,
+        others: [CGRect]
+    ) -> [CGPoint] {
+        guard !others.isEmpty else { return [] }
+        var finalOrigins = [CGPoint?](repeating: nil, count: others.count)
+        var occupied: [CGRect] = [anchorRect]
+        var displacedIndices: [Int] = []
+
+        // Pass 1: reserve every stationary display that doesn't intersect anchorRect or an earlier stationary display.
+        for (i, other) in others.enumerated() {
+            let rounded = CGRect(
+                origin: CGPoint(x: other.minX.rounded(), y: other.minY.rounded()),
+                size: other.size
+            )
+            if occupied.allSatisfy({ !$0.intersects(rounded) }) {
+                finalOrigins[i] = rounded.origin
+                occupied.append(rounded)
+            } else {
+                displacedIndices.append(i)
+            }
+        }
+
+        // Pass 2: place each displaced display against the entire occupied set.
+        for i in displacedIndices {
+            let size = others[i].size
+            let occUnion = occupied.reduce(CGRect.null) { $0.union($1) }
+            var candidates: [CGPoint] = [
+                CGPoint(x: (anchorRect.midX - size.width / 2.0).rounded(), y: anchorRect.maxY.rounded()),
+                CGPoint(x: anchorRect.minX.rounded(), y: anchorRect.maxY.rounded()),
+                CGPoint(x: (anchorRect.maxX - size.width).rounded(), y: anchorRect.maxY.rounded()),
+            ]
+            // Also try placing flush to the right or left of any existing occupied rect along the row below anchorRect.
+            for occ in occupied {
+                candidates.append(CGPoint(x: occ.maxX.rounded(), y: anchorRect.maxY.rounded()))
+                candidates.append(CGPoint(x: (occ.minX - size.width).rounded(), y: anchorRect.maxY.rounded()))
+            }
+            candidates.append(contentsOf: [
+                CGPoint(x: (anchorRect.midX - size.width / 2.0).rounded(), y: (anchorRect.minY - size.height).rounded()),
+                CGPoint(x: occUnion.maxX.rounded(), y: anchorRect.minY.rounded()),
+                CGPoint(x: (occUnion.minX - size.width).rounded(), y: anchorRect.minY.rounded()),
+                CGPoint(x: (occUnion.midX - size.width / 2.0).rounded(), y: occUnion.maxY.rounded()),
+                CGPoint(x: occUnion.maxX.rounded(), y: occUnion.maxY.rounded()),
+            ])
+
+            let chosen = candidates.first { origin in
+                let rect = CGRect(origin: origin, size: size)
+                return occupied.allSatisfy { !$0.intersects(rect) }
+            } ?? CGPoint(x: occUnion.maxX.rounded(), y: occUnion.maxY.rounded())
+
+            finalOrigins[i] = chosen
+            occupied.append(CGRect(origin: chosen, size: size))
+        }
+
+        return finalOrigins.enumerated().map { idx, pt in
+            pt ?? CGPoint(x: others[idx].minX.rounded(), y: others[idx].minY.rounded())
+        }
     }
 }
 
@@ -167,18 +246,33 @@ public final class DisplayTopology {
         var cfg: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&cfg) == .success else { return false }
         if CGDisplayMirrorsDisplay(primaryVirtual.displayID) != kCGNullDirectDisplay {
-            CGConfigureDisplayMirrorOfDisplay(cfg, primaryVirtual.displayID, kCGNullDirectDisplay)
+            let err = CGConfigureDisplayMirrorOfDisplay(cfg, primaryVirtual.displayID, kCGNullDirectDisplay)
+            if err != .success {
+                CGCancelDisplayConfiguration(cfg)
+                Log.warn("topology: space evacuation un-mirror primaryVirtual failed (err \(err.rawValue))")
+                return false
+            }
         }
         let targetOrigin = hasOtherPhysical ? (savedPhysicalOrigin ?? physical.bounds.origin) : .zero
-        CGConfigureDisplayOrigin(cfg, primaryVirtual.displayID, Int32(targetOrigin.x.rounded()), Int32(targetOrigin.y.rounded()))
-        CGConfigureDisplayMirrorOfDisplay(cfg, physical.displayID, primaryVirtual.displayID)
-        let st = CGCompleteDisplayConfiguration(cfg, .forSession)
-        if st == .success {
-            Log.info("topology: evacuating pre-existing Spaces/windows from physical \(physical.displayID) -> '\(primaryVirtual.spec.name)' (\(primaryVirtual.displayID))")
-            return true
+        let originErr = CGConfigureDisplayOrigin(cfg, primaryVirtual.displayID, Int32(targetOrigin.x.rounded()), Int32(targetOrigin.y.rounded()))
+        let mirrorErr = CGConfigureDisplayMirrorOfDisplay(cfg, physical.displayID, primaryVirtual.displayID)
+        guard originErr == .success, mirrorErr == .success else {
+            CGCancelDisplayConfiguration(cfg)
+            Log.warn("topology: space evacuation configure failed (origin=\(originErr.rawValue) mirror=\(mirrorErr.rawValue))")
+            return false
         }
-        Log.warn("topology: space evacuation mirror step failed (err \(st.rawValue)); falling back to direct arrangement")
-        return false
+        let st = CGCompleteDisplayConfiguration(cfg, .forSession)
+        guard st == .success else {
+            Log.warn("topology: space evacuation mirror step failed (err \(st.rawValue)); falling back to direct arrangement")
+            return false
+        }
+        let actualMaster = CGDisplayMirrorsDisplay(physical.displayID)
+        if actualMaster != primaryVirtual.displayID {
+            Log.warn("topology: space evacuation committed but physical \(physical.displayID) mirrors \(actualMaster) instead of \(primaryVirtual.displayID)")
+            return false
+        }
+        Log.info("topology: evacuating pre-existing Spaces/windows from physical \(physical.displayID) -> '\(primaryVirtual.spec.name)' (\(primaryVirtual.displayID))")
+        return true
     }
 
     /// Arranges the virtual displays to replace `physical` in global display space, and parks `physical`
@@ -206,13 +300,13 @@ public final class DisplayTopology {
         }
 
         var otherFrames: [CGRect] = []
-        var activeOtherIDs = Set<CGDirectDisplayID>()
+        var orderedOtherIDs: [CGDirectDisplayID] = []
         for id in activeIDs.prefix(Int(count)) {
             if id == physical.displayID || virtualIDSet.contains(id) { continue }
             if DisplayEnumerator.isVSplitVirtual(id) { continue }
             if CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay { continue }
             let b = CGDisplayBounds(id)
-            activeOtherIDs.insert(id)
+            orderedOtherIDs.append(id)
             if isNewMonitor || savedOtherOrigins[id] == nil {
                 savedOtherOrigins[id] = b.origin
             }
@@ -242,15 +336,24 @@ public final class DisplayTopology {
             return false
         }
 
+        func checked(_ op: String, _ err: CGError) -> Bool {
+            if err != .success {
+                CGCancelDisplayConfiguration(cfg)
+                Log.error("topology: \(op) failed (err \(err.rawValue))")
+                return false
+            }
+            return true
+        }
+
         // Explicitly un-mirror BOTH the physical display and all virtual displays (macOS can auto-mirror
         // a newly attached virtual display onto the physical monitor, or we may have just completed Space evacuation).
         let physicalWasMirrored = CGDisplayMirrorsDisplay(physical.displayID) != kCGNullDirectDisplay
         if physicalWasMirrored {
-            CGConfigureDisplayMirrorOfDisplay(cfg, physical.displayID, kCGNullDirectDisplay)
+            guard checked("un-mirror physical", CGConfigureDisplayMirrorOfDisplay(cfg, physical.displayID, kCGNullDirectDisplay)) else { return false }
         }
         for vd in virtuals {
             if CGDisplayMirrorsDisplay(vd.displayID) != kCGNullDirectDisplay {
-                CGConfigureDisplayMirrorOfDisplay(cfg, vd.displayID, kCGNullDirectDisplay)
+                guard checked("un-mirror virtual \(vd.displayID)", CGConfigureDisplayMirrorOfDisplay(cfg, vd.displayID, kCGNullDirectDisplay)) else { return false }
             }
         }
 
@@ -265,24 +368,27 @@ public final class DisplayTopology {
                 if !physicalWasMirrored, let curMode {
                     Log.warn("topology: physical display \(physical.displayID) mode shifted to \(curMode.width)x\(curMode.height) (\(curMode.pixelWidth)px); restoring \(savedMode.width)x\(savedMode.height) (\(savedMode.pixelWidth)px)")
                 }
-                CGConfigureDisplayWithDisplayMode(cfg, physical.displayID, savedMode, nil)
+                guard checked("restore physical mode", CGConfigureDisplayWithDisplayMode(cfg, physical.displayID, savedMode, nil)) else { return false }
             }
         }
 
         for (vd, origin) in zip(virtuals, arrangement.virtualOrigins) {
-            CGConfigureDisplayOrigin(cfg, vd.displayID, Int32(origin.x.rounded()), Int32(origin.y.rounded()))
+            guard checked("origin virtual \(vd.displayID)", CGConfigureDisplayOrigin(cfg, vd.displayID, Int32(origin.x.rounded()), Int32(origin.y.rounded()))) else { return false }
         }
 
-        for (id, origin) in savedOtherOrigins where activeOtherIDs.contains(id) {
-            CGConfigureDisplayOrigin(cfg, id, Int32(origin.x.rounded()), Int32(origin.y.rounded()))
+        for (id, origin) in zip(orderedOtherIDs, arrangement.adjustedOtherOrigins) {
+            guard checked("origin other \(id)", CGConfigureDisplayOrigin(cfg, id, Int32(origin.x.rounded()), Int32(origin.y.rounded()))) else { return false }
         }
 
-        CGConfigureDisplayOrigin(
-            cfg,
-            physical.displayID,
-            Int32(arrangement.parkedPhysicalOrigin.x.rounded()),
-            Int32(arrangement.parkedPhysicalOrigin.y.rounded())
-        )
+        guard checked(
+            "origin physical \(physical.displayID)",
+            CGConfigureDisplayOrigin(
+                cfg,
+                physical.displayID,
+                Int32(arrangement.parkedPhysicalOrigin.x.rounded()),
+                Int32(arrangement.parkedPhysicalOrigin.y.rounded())
+            )
+        ) else { return false }
 
         let completeErr = CGCompleteDisplayConfiguration(cfg, .forSession)
         if completeErr != .success {
@@ -339,72 +445,136 @@ public final class DisplayTopology {
     /// Temporarily promotes the physical monitor to primary `(0, 0)` during macOS Lock Screen / Fast User Switching
     /// if a virtual display was primary, ensuring `loginwindow` renders the unlock password prompt on the physical
     /// monitor while keeping virtual displays (and their Spaces/windows) alive.
-    public func promotePhysicalForLockIfNeeded(physicalID: CGDirectDisplayID, virtuals: [VirtualDisplay]) {
-        guard !promotedForLock, CGDisplayIsOnline(physicalID) != 0 else { return }
+    /// Returns `true` if no promotion was needed or promotion succeeded; returns `false` if skipped (asleep) or failed
+    /// so the caller can schedule a deferred retry on display wake.
+    @discardableResult
+    public func promotePhysicalForLockIfNeeded(physicalID: CGDirectDisplayID, virtuals: [VirtualDisplay]) -> Bool {
+        if promotedForLock { return true }
         let mainID = CGMainDisplayID()
-        guard virtuals.contains(where: { $0.displayID == mainID }) else { return }
+        guard virtuals.contains(where: { $0.displayID == mainID }) else { return true }
+        guard CGDisplayIsOnline(physicalID) != 0,
+              CGDisplayIsActive(physicalID) != 0,
+              CGDisplayIsAsleep(physicalID) == 0 else {
+            return false
+        }
 
         let pBounds = CGDisplayBounds(physicalID)
         var cfg: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
-        CGConfigureDisplayOrigin(cfg, physicalID, 0, 0)
+        guard CGBeginDisplayConfiguration(&cfg) == .success else { return false }
+        if CGConfigureDisplayOrigin(cfg, physicalID, 0, 0) != .success {
+            CGCancelDisplayConfiguration(cfg)
+            return false
+        }
         var vx = Int32(pBounds.width.rounded())
         for vd in virtuals {
-            CGConfigureDisplayOrigin(cfg, vd.displayID, vx, Int32(pBounds.height.rounded()))
+            if CGConfigureDisplayOrigin(cfg, vd.displayID, vx, Int32(pBounds.height.rounded())) != .success {
+                CGCancelDisplayConfiguration(cfg)
+                return false
+            }
             vx += Int32(vd.spec.pointWidth)
         }
         let st = CGCompleteDisplayConfiguration(cfg, .forSession)
-        if st == .success {
+        if st == .success && CGMainDisplayID() == physicalID {
             promotedForLock = true
             Log.info("topology: promoted physical display \(physicalID) to (0,0) for lock screen")
-        } else {
-            Log.warn("topology: failed to promote physical display for lock screen (err \(st.rawValue))")
+            return true
         }
+        Log.warn("topology: failed to promote physical display for lock screen (err \(st.rawValue), main=\(CGMainDisplayID()))")
+        return false
     }
 
     /// True if `promotePhysicalForLockIfNeeded` swapped display origins while locked.
     public var wasPromotedForLock: Bool { promotedForLock }
 
-    /// Restores the physical display and other monitors to their pre-split origins.
+    /// Restores the physical display and other monitors to their pre-split origins using the shared collision-free
+    /// placement solver. Preserves the saved snapshot on failure so retries still have original origins/modes.
     /// Call AFTER destroying virtual displays so WindowServer doesn't collide `displayID` with `V0` at `(0,0)`.
-    public func restorePhysicalOrigin(displayID: CGDirectDisplayID) {
-        defer {
+    @discardableResult
+    public func restorePhysicalOrigin(displayID: CGDirectDisplayID, forceClear: Bool = false) -> Bool {
+        func clearSaved() {
             savedPhysicalOrigin = nil
             savedPhysicalUUID = nil
             savedPhysicalMode = nil
             savedOtherOrigins.removeAll()
             promotedForLock = false
         }
-        guard let savedOrigin = savedPhysicalOrigin, CGDisplayIsOnline(displayID) != 0 else { return }
+
+        guard let savedOrigin = savedPhysicalOrigin else {
+            if forceClear { clearSaved() }
+            return true
+        }
+        guard CGDisplayIsOnline(displayID) != 0 else {
+            clearSaved()
+            return true
+        }
+
         var cfg: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
+        guard CGBeginDisplayConfiguration(&cfg) == .success else {
+            if forceClear { clearSaved() }
+            return false
+        }
+
+        func checked(_ op: String, _ err: CGError) -> Bool {
+            if err != .success {
+                CGCancelDisplayConfiguration(cfg)
+                Log.warn("topology: restore \(op) failed (err \(err.rawValue))")
+                return false
+            }
+            return true
+        }
+
         if CGDisplayMirrorsDisplay(displayID) != kCGNullDirectDisplay {
-            CGConfigureDisplayMirrorOfDisplay(cfg, displayID, kCGNullDirectDisplay)
+            guard checked("un-mirror", CGConfigureDisplayMirrorOfDisplay(cfg, displayID, kCGNullDirectDisplay)) else {
+                if forceClear { clearSaved() }
+                return false
+            }
         }
         if let savedMode = savedPhysicalMode,
            let curMode = CGDisplayCopyDisplayMode(displayID),
            (curMode.width != savedMode.width || curMode.height != savedMode.height || curMode.pixelWidth != savedMode.pixelWidth) {
-            CGConfigureDisplayWithDisplayMode(cfg, displayID, savedMode, nil)
+            guard checked("mode", CGConfigureDisplayWithDisplayMode(cfg, displayID, savedMode, nil)) else {
+                if forceClear { clearSaved() }
+                return false
+            }
         }
-        let activeOthers = savedOtherOrigins.filter { CGDisplayIsOnline($0.key) != 0 && CGDisplayIsActive($0.key) != 0 }
-        var targetOrigin = activeOthers.isEmpty ? .zero : savedOrigin
-        if !activeOthers.isEmpty,
-           let primaryOtherID = activeOthers.first(where: { abs($0.value.x) < 1 && abs($0.value.y) < 1 })?.key,
+
+        let orderedOthers: [(id: CGDirectDisplayID, savedOrigin: CGPoint, size: CGSize)] = savedOtherOrigins
+            .filter { CGDisplayIsOnline($0.key) != 0 && CGDisplayIsActive($0.key) != 0 }
+            .sorted { $0.key < $1.key }
+            .map { ($0.key, $0.value, CGDisplayBounds($0.key).size) }
+
+        let pSize = savedPhysicalMode.map { CGSize(width: $0.width, height: $0.height) } ?? CGDisplayBounds(displayID).size
+        var targetOrigin = orderedOthers.isEmpty ? .zero : savedOrigin
+        if !orderedOthers.isEmpty,
+           let primaryOther = orderedOthers.first(where: { abs($0.savedOrigin.x) < 1 && abs($0.savedOrigin.y) < 1 }),
            abs(targetOrigin.x) < 1 && abs(targetOrigin.y) < 1 {
             // Clamshell -> lid-open -> deactivate: place physical monitor cleanly above the primary built-in screen.
-            let pBounds = CGDisplayBounds(displayID)
-            let otherBounds = CGDisplayBounds(primaryOtherID)
             targetOrigin = CGPoint(
-                x: (otherBounds.midX - pBounds.width / 2.0).rounded(),
-                y: (otherBounds.minY - pBounds.height).rounded()
+                x: (primaryOther.savedOrigin.x + primaryOther.size.width / 2.0 - pSize.width / 2.0).rounded(),
+                y: (primaryOther.savedOrigin.y - pSize.height).rounded()
             )
         }
-        CGConfigureDisplayOrigin(cfg, displayID, Int32(targetOrigin.x.rounded()), Int32(targetOrigin.y.rounded()))
-        for (id, o) in activeOthers {
-            CGConfigureDisplayOrigin(cfg, id, Int32(o.x.rounded()), Int32(o.y.rounded()))
+        let restoredPhysRect = CGRect(origin: targetOrigin, size: pSize)
+        guard checked("physical origin", CGConfigureDisplayOrigin(cfg, displayID, Int32(targetOrigin.x.rounded()), Int32(targetOrigin.y.rounded()))) else {
+            if forceClear { clearSaved() }
+            return false
         }
+
+        let otherRects = orderedOthers.map { CGRect(origin: $0.savedOrigin, size: $0.size) }
+        let resolvedOtherOrigins = TopologyPlanner.resolveNonOverlappingOrigins(anchorRect: restoredPhysRect, others: otherRects)
+        for (other, finalOrigin) in zip(orderedOthers, resolvedOtherOrigins) {
+            guard checked("other \(other.id) origin", CGConfigureDisplayOrigin(cfg, other.id, Int32(finalOrigin.x.rounded()), Int32(finalOrigin.y.rounded()))) else {
+                if forceClear { clearSaved() }
+                return false
+            }
+        }
+
         let st = CGCompleteDisplayConfiguration(cfg, .forSession)
         Log.info("topology: restored physical display \(displayID) to (\(Int(targetOrigin.x)),\(Int(targetOrigin.y))) -> \(st == .success ? "ok" : "err \(st.rawValue)")")
+        if st == .success || forceClear {
+            clearSaved()
+        }
+        return st == .success
     }
 }
 
@@ -461,13 +631,38 @@ public enum WindowGather {
         return false
     }
 
+    /// Pure classifier for Mission Control / App Exposé Dock overlay windows.
+    /// Requires non-zero visibility alpha and substantial dimensions so transparent 1x1 or hidden Dock windows
+    /// never cause persistent false positives.
+    public static func isMissionControlDockWindow(
+        owner: String,
+        name: String,
+        layer: Int,
+        alpha: Double,
+        bounds: CGRect
+    ) -> Bool {
+        guard owner == "Dock", alpha > 0.01, bounds.width >= 400, bounds.height >= 200 else {
+            return false
+        }
+        if name == "Mission Control" || name == "Spaces" {
+            return true
+        }
+        if layer >= 17 && layer <= 25 {
+            if abs(bounds.origin.y + 1.0) < 0.5 { return true }
+            if bounds.width >= 500 && bounds.height >= 300 { return true }
+        }
+        return false
+    }
+
     /// Fast (<0.3 ms), zero-Accessibility single-pass audit of WindowServer's on-screen window list:
     /// 1. Detects real application windows trapped behind CanvasWindow on `physicalID`.
-    /// 2. Detects whether Mission Control / App Exposé is currently active on screen.
+    /// 2. Detects whether Mission Control / App Exposé is currently active on screen (omitting `.excludeDesktopElements`
+    ///    so Dock's Mission Control backdrop / `y == -1` overlay windows are visible).
+    /// Safe to call off the main thread so WindowServer IPC never stalls `@MainActor`.
     public static func auditPhysicalDisplay(_ physicalID: CGDirectDisplayID) -> PhysicalDisplayAudit {
         let physBounds = CGDisplayBounds(physicalID)
         let myPID = ProcessInfo.processInfo.processIdentifier
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
             return PhysicalDisplayAudit(strandedApps: [], missionControlActive: false)
         }
 
@@ -479,25 +674,24 @@ public enum WindowGather {
             let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
             let name = (w[kCGWindowName as String] as? String) ?? ""
             let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
             guard let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: boundsDict) else {
                 continue
             }
 
-            if owner == "Dock" && ((layer >= 17 && layer <= 25 && rect.width >= 500 && rect.height >= 300)
-                                   || name == "Mission Control" || name == "Spaces") {
+            if isMissionControlDockWindow(owner: owner, name: name, layer: layer, alpha: alpha, bounds: rect) {
                 missionControl = true
                 continue
             }
 
             guard layer == 0,
+                  alpha > 0.01,
                   let pidNum = w[kCGWindowOwnerPID as String] as? NSNumber else {
                 continue
             }
             let pid = pid_t(pidNum.int32Value)
             guard pid != myPID, !ignoredSystemOwners.contains(owner) else { continue }
-            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
-            guard alpha > 0.01 else { continue }
             if owner == "Finder" && name.isEmpty
                 && abs(rect.width - physBounds.width) < 4
                 && abs(rect.height - physBounds.height) < 4 {
@@ -514,7 +708,44 @@ public enum WindowGather {
         return PhysicalDisplayAudit(strandedApps: stranded, missionControlActive: missionControl)
     }
 
-    /// Moves windows off `physicalID` onto `virtuals`.
+    private static let migrationQueue = DispatchQueue(label: "dev.vsplit.ax.migrate", qos: .userInitiated)
+    private static let migrationLock = NSLock()
+    private static var migrationEpoch: UInt64 = 0
+    private static var inFlightPIDs: Set<pid_t> = []
+
+    /// Immediately invalidates any queued or in-progress background AX window migration jobs
+    /// (called on Mission Control entry, layout change, pause/lock, and deactivation).
+    public static func cancelPendingMigrations() {
+        migrationLock.lock()
+        migrationEpoch &+= 1
+        inFlightPIDs.removeAll()
+        migrationLock.unlock()
+    }
+
+    private static func currentMigrationEpoch() -> UInt64 {
+        migrationLock.lock()
+        defer { migrationLock.unlock() }
+        return migrationEpoch
+    }
+
+    private static func claimPIDs(_ apps: [(pid: pid_t, name: String)]) -> (epoch: UInt64, claimed: [(pid: pid_t, name: String)]) {
+        migrationLock.lock()
+        defer { migrationLock.unlock() }
+        let epoch = migrationEpoch
+        let fresh = apps.filter { !inFlightPIDs.contains($0.pid) }
+        for a in fresh { inFlightPIDs.insert(a.pid) }
+        return (epoch, fresh)
+    }
+
+    private static func releasePIDs(_ pids: [pid_t], epoch: UInt64) {
+        migrationLock.lock()
+        if migrationEpoch == epoch {
+            for p in pids { inFlightPIDs.remove(p) }
+        }
+        migrationLock.unlock()
+    }
+
+    /// Moves windows off `physicalID` onto `virtuals` on a serialized, cancellable, per-PID-deduplicated queue.
     /// - `onlyPIDs`: when non-nil, only inspects those PIDs (sub-millisecond targeted rescue when Finder/Chrome activates).
     /// - `preferredPaneIndex`: when non-nil, places rescued windows directly onto that pane (e.g. the pane under the cursor)
     ///   and raises them; when nil, maps each window spatially by its previous position on the ultrawide.
@@ -557,30 +788,40 @@ public enum WindowGather {
             }
             .map { ($0.processIdentifier, $0.localizedName ?? "app") }
 
-        guard !appInfos.isEmpty else {
+        let (epoch, claimed) = claimPIDs(appInfos)
+        guard !claimed.isEmpty else {
             completion?(0)
             return
         }
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        let claimedPIDs = claimed.map(\.pid)
+        migrationQueue.async {
+            defer { releasePIDs(claimedPIDs, epoch: epoch) }
+            guard currentMigrationEpoch() == epoch else {
+                if let completion { DispatchQueue.main.async { completion(0) } }
+                return
+            }
             let result = performMigration(
                 physBounds: physBounds,
                 targets: targets,
-                apps: appInfos,
+                apps: claimed,
                 physicalID: physicalID,
-                preferredPaneIndex: preferredPaneIndex
+                preferredPaneIndex: preferredPaneIndex,
+                expectedEpoch: epoch
             )
-            // If we exited Full-Screen on any trapped window on `P`, schedule one follow-up move after macOS
-            // completes the ~0.4s Full-Screen exit transition.
-            if !result.exitedFullScreenPIDs.isEmpty {
-                let followUpApps = appInfos.filter { result.exitedFullScreenPIDs.contains($0.pid) }
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.5) {
+            // If we exited Full-Screen on any trapped window on `P`, schedule one cancellable follow-up move
+            // after macOS completes the ~0.4s Full-Screen exit transition.
+            if !result.exitedFullScreenPIDs.isEmpty, currentMigrationEpoch() == epoch {
+                let followUpApps = claimed.filter { result.exitedFullScreenPIDs.contains($0.pid) }
+                migrationQueue.asyncAfter(deadline: .now() + 0.5) {
+                    guard currentMigrationEpoch() == epoch else { return }
                     _ = performMigration(
                         physBounds: physBounds,
                         targets: targets,
                         apps: followUpApps,
                         physicalID: physicalID,
-                        preferredPaneIndex: preferredPaneIndex
+                        preferredPaneIndex: preferredPaneIndex,
+                        expectedEpoch: epoch
                     )
                 }
             }
@@ -608,12 +849,14 @@ public enum WindowGather {
         targets: [PaneTarget],
         apps: [(pid: pid_t, name: String)],
         physicalID: CGDirectDisplayID,
-        preferredPaneIndex: Int?
+        preferredPaneIndex: Int?,
+        expectedEpoch: UInt64
     ) -> MigrationResult {
         var moved = 0
         var exitedFullScreenPIDs = Set<pid_t>()
 
         for app in apps {
+            guard currentMigrationEpoch() == expectedEpoch else { break }
             let axApp = AXUIElementCreateApplication(app.pid)
             AXUIElementSetMessagingTimeout(axApp, 0.2)
 
@@ -622,6 +865,7 @@ public enum WindowGather {
                   let windows = rawWindows as? [AXUIElement] else { continue }
 
             for window in windows {
+                guard currentMigrationEpoch() == expectedEpoch else { break }
                 let role = stringAttr(window, kAXRoleAttribute) ?? ""
                 let subrole = stringAttr(window, kAXSubroleAttribute) ?? ""
                 let title = stringAttr(window, kAXTitleAttribute) ?? ""
@@ -644,6 +888,7 @@ public enum WindowGather {
                 // Exit Full-Screen on the hidden parked physical display first; try AXFullScreen attribute,
                 // then fall back to pressing the window's Full-Screen button (required for Chromium/Electron apps).
                 if boolAttr(window, "AXFullScreen") {
+                    guard currentMigrationEpoch() == expectedEpoch else { break }
                     var exited = AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse) == .success
                     if !exited, let fsBtn = attr(window, kAXFullScreenButtonAttribute),
                        CFGetTypeID(fsBtn) == AXUIElementGetTypeID() {
@@ -696,20 +941,38 @@ public enum WindowGather {
                 guard let sizeVal = AXValueCreate(.cgSize, &newSize),
                       let posVal = AXValueCreate(.cgPoint, &newPos) else { continue }
 
+                guard currentMigrationEpoch() == expectedEpoch else { break }
                 if newSize != size { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal) }
                 let err = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
                 if newSize != size { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal) }
 
-                // Verify the window actually left the parked physical display; if WindowServer pinned it to P's Space,
-                // invoke the app's native "Window -> Move to <Display>" menu item to transfer CGSSpace ownership cleanly.
-                var relocated = (err == .success)
-                if relocated, let afterPos = pointAttr(window),
-                   isWindowOnPhysical(CGRect(origin: afterPos, size: newSize), physicalBounds: physBounds) {
-                    relocated = triggerMoveToDisplayMenu(axApp: axApp, displayName: target.name)
+                // Verify the window actually left the parked physical display using its live measured size;
+                // if WindowServer pinned it to P's Space, verify focus on this exact window and invoke
+                // "Window -> Move to <Display>".
+                var relocated = false
+                if err == .success, let afterPos = pointAttr(window) {
+                    let afterSize = sizeAttr(window) ?? newSize
+                    let afterRect = CGRect(origin: afterPos, size: afterSize)
+                    if !isWindowOnPhysical(afterRect, physicalBounds: physBounds) {
+                        relocated = true
+                    }
+                }
+                if !relocated && currentMigrationEpoch() == expectedEpoch {
+                    AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                    if let focused = attr(axApp, kAXFocusedWindowAttribute),
+                       CFGetTypeID(focused) == AXUIElementGetTypeID(),
+                       CFEqual(focused, window),
+                       triggerMoveToDisplayMenu(axApp: axApp, expectedWindow: window, displayName: target.name, expectedEpoch: expectedEpoch),
+                       let afterMenuPos = pointAttr(window) {
+                        let afterSize = sizeAttr(window) ?? newSize
+                        if !isWindowOnPhysical(CGRect(origin: afterMenuPos, size: afterSize), physicalBounds: physBounds) {
+                            relocated = true
+                        }
+                    }
                 }
 
                 if relocated {
-                    if preferredPaneIndex != nil {
+                    if preferredPaneIndex != nil && currentMigrationEpoch() == expectedEpoch {
                         AXUIElementPerformAction(window, kAXRaiseAction as CFString)
                     }
                     moved += 1
@@ -724,8 +987,15 @@ public enum WindowGather {
         return MigrationResult(moved: moved, exitedFullScreenPIDs: exitedFullScreenPIDs)
     }
 
-    /// Searches the app's `Window` menu for macOS's native `Move to <displayName>` item and triggers it.
-    private static func triggerMoveToDisplayMenu(axApp: AXUIElement, displayName: String) -> Bool {
+    /// Searches the app's `Window` menu for macOS's native `Move to <displayName>` item and triggers it
+    /// only after re-verifying cancellation epoch and focused window identity.
+    private static func triggerMoveToDisplayMenu(
+        axApp: AXUIElement,
+        expectedWindow: AXUIElement,
+        displayName: String,
+        expectedEpoch: UInt64
+    ) -> Bool {
+        guard currentMigrationEpoch() == expectedEpoch else { return false }
         guard let bar = attr(axApp, kAXMenuBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID() else { return false }
         guard let topItems = attr(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement] else { return false }
         let targetSuffix = displayName.lowercased()
@@ -737,6 +1007,12 @@ public enum WindowGather {
             for item in items {
                 let itemTitle = (stringAttr(item, kAXTitleAttribute) ?? "").lowercased()
                 if itemTitle.contains(targetSuffix) && itemTitle.contains("move") {
+                    guard currentMigrationEpoch() == expectedEpoch,
+                          let focused = attr(axApp, kAXFocusedWindowAttribute),
+                          CFGetTypeID(focused) == AXUIElementGetTypeID(),
+                          CFEqual(focused, expectedWindow) else {
+                        return false
+                    }
                     if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
                         return true
                     }

@@ -22,6 +22,7 @@ final class StatusPanel: NSPanel {
 /// Hosts the Control Center-style menu bar panel below the NSStatusItem without activating the app.
 @MainActor
 public final class StatusPanelController: NSObject, NSWindowDelegate {
+    private let manager: SplitManager
     private let item: NSStatusItem
     private let panel: StatusPanel
     private var hosting: NSHostingView<AnyView>!
@@ -31,6 +32,7 @@ public final class StatusPanelController: NSObject, NSWindowDelegate {
     public var shouldHideOnDismiss: () -> Bool = { true }
 
     public init(item: NSStatusItem, manager: SplitManager, actions inner: MenuBarActions) {
+        self.manager = manager
         self.item = item
         self.panel = StatusPanel(
             contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
@@ -111,6 +113,7 @@ public final class StatusPanelController: NSObject, NSWindowDelegate {
     }
 
     public func show() {
+        manager.refreshDisplays()
         place()
         panel.makeKeyAndOrderFront(nil)
         item.button?.highlight(true)
@@ -249,6 +252,14 @@ public struct MenuBarPanelView: View {
                 .font(.system(size: 11))
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
+            } else if let opErr = manager.lastOperationError {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(opErr).fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.system(size: 11))
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
             } else if case .standby(_, let name, let layout) = manager.state {
                 HStack(spacing: 8) {
                     Image(systemName: "cable.connector").foregroundStyle(.secondary)
@@ -273,19 +284,31 @@ public struct MenuBarPanelView: View {
                     .padding(.horizontal, 10)
                     .padding(.bottom, 10)
 
-                if !manager.hasAccessibility && !manager.strandedWindowApps.isEmpty {
+                if !manager.strandedWindowApps.isEmpty {
                     let previewNames = manager.strandedWindowApps.prefix(3).joined(separator: ", ")
                     let suffix = manager.strandedWindowApps.count > 3 ? " +\(manager.strandedWindowApps.count - 3)" : ""
-                    PermissionWarningCard(
-                        title: "Windows hidden on physical display",
-                        detail: "\(previewNames)\(suffix) have windows behind the split canvas. Grant Accessibility so VSplit automatically brings them onto your split screens.",
-                        buttonTitle: "Enable Accessibility"
-                    ) {
-                        Permissions.requestAccessibility()
-                        Permissions.openAccessibilitySettings()
+                    if !manager.hasAccessibility {
+                        PermissionWarningCard(
+                            title: "Windows hidden on physical display",
+                            detail: "\(previewNames)\(suffix) have windows behind the split canvas. Grant Accessibility so VSplit automatically brings them onto your split screens.",
+                            buttonTitle: "Enable Accessibility"
+                        ) {
+                            Permissions.requestAccessibility()
+                            Permissions.openAccessibilitySettings()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 10)
+                    } else if !manager.config.gatherWindowsOnActivate {
+                        PermissionWarningCard(
+                            title: "Windows hidden on physical display",
+                            detail: "\(previewNames)\(suffix) have windows behind the split canvas.",
+                            buttonTitle: "Gather Windows"
+                        ) {
+                            manager.gatherWindows()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 10)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 10)
                 }
             }
 
@@ -528,10 +551,11 @@ private struct LayoutGrid: View {
     var body: some View {
         LazyVGrid(columns: columns, spacing: 6) {
             ForEach(SplitLayout.presets, id: \.id) { layout in
+                let feasible = manager.selectedDisplay.map { manager.isLayoutFeasible(layout, for: $0) } ?? false
                 LayoutOptionTile(
                     layout: layout,
                     selected: activeLayout == layout,
-                    disabled: manager.selectedDisplay == nil
+                    disabled: !feasible
                 ) {
                     manager.applyLayout(layout)
                 }

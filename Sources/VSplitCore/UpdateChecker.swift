@@ -18,7 +18,7 @@ public enum UpdateChecker {
     }
 
     public static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.3"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.4"
     }
 
     public static func checkNow() async -> UpdateCheckResult {
@@ -57,12 +57,23 @@ public enum UpdateChecker {
         }
     }
 
-    /// Accepts only `https://github.com/AR1011/vsplit/...` release URLs.
+    /// Accepts only canonical `https://github.com/AR1011/vsplit/releases/...` URLs with no credentials,
+    /// nonstandard ports, or path traversal segments.
     public static func validatedReleaseURL(_ raw: String) -> URL? {
         guard let url = URL(string: raw),
-              url.scheme?.lowercased() == "https",
-              url.host?.lowercased() == "github.com",
-              url.path.hasPrefix("/AR1011/vsplit/") else {
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "github.com",
+              components.port == nil,
+              components.user == nil,
+              components.password == nil else {
+            return nil
+        }
+        let rawPath = components.path
+        guard !rawPath.contains(".."), !rawPath.contains("//") else { return nil }
+        let standardizedPath = url.standardized.path
+        guard standardizedPath.hasPrefix("/AR1011/vsplit/releases/tag/")
+                || standardizedPath == "/AR1011/vsplit/releases/latest" else {
             return nil
         }
         return url

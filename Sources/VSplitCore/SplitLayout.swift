@@ -147,11 +147,21 @@ public enum SplitLayout: Codable, Equatable, Hashable, Sendable {
         case "25/25/25/25", "4cols", "even4", "4": return .even4
         case "2x2", "quad", "quad2x2": return .quad2x2
         default:
-            let parts = s.split(whereSeparator: { $0 == "/" || $0 == ":" || $0 == "," })
-                .compactMap { Double($0) }
-            guard parts.count >= 2 && parts.count <= 4 && parts.allSatisfy({ $0 > 0 }) else { return nil }
+            let tokens = s.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "/" || $0 == ":" || $0 == "," })
+            guard tokens.count >= 2 && tokens.count <= 4 else { return nil }
+            var parts: [Double] = []
+            parts.reserveCapacity(tokens.count)
+            for token in tokens {
+                let trimmed = token.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.isEmpty, let v = Double(trimmed), v.isFinite, v > 0 else { return nil }
+                parts.append(v)
+            }
             let sum = parts.reduce(0, +)
-            return .custom(parts.map { $0 / sum })
+            guard sum.isFinite && sum > 0 else { return nil }
+            let normalized = parts.map { $0 / sum }
+            // Reject tiny ratios (<= 5%) instead of silently dropping them and altering pane count.
+            guard normalized.allSatisfy({ $0 > 0.05 }) else { return nil }
+            return .custom(normalized)
         }
     }
 }

@@ -104,21 +104,35 @@ public final class VirtualDisplay {
 
         var cfg: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
-        CGConfigureDisplayWithDisplayMode(cfg, displayID, mode, nil)
+        let modeErr = CGConfigureDisplayWithDisplayMode(cfg, displayID, mode, nil)
+        guard modeErr == .success else {
+            CGCancelDisplayConfiguration(cfg)
+            Log.warn("virtual display id=\(displayID): CGConfigureDisplayWithDisplayMode failed (err \(modeErr.rawValue))")
+            return
+        }
         let st = CGCompleteDisplayConfiguration(cfg, .forSession)
         Log.info("virtual display id=\(displayID): mode \(mode.width)x\(mode.height) \(mode.pixelWidth)px \(Int(mode.refreshRate.rounded()))Hz -> \(st == .success ? "ok" : "err \(st.rawValue)")")
     }
 }
 
+private final class WeakVirtualDisplayBox {
+    weak var display: VirtualDisplay?
+    init(_ display: VirtualDisplay) { self.display = display }
+}
+
 /// Manages a set of live virtual displays for the active split session.
 public final class VirtualDisplaySet {
     public private(set) var displays: [VirtualDisplay] = []
-    private var nextSlot = 0
+    /// Tracks every VirtualDisplay still alive in memory (including ones retiring during rapid switches)
+    /// so we never reuse an EDID slot while a previous VirtualDisplay using that slot is still live.
+    private var liveSlotRefs: [Int: WeakVirtualDisplayBox] = [:]
 
     public init() {}
 
     /// Creates virtual displays matching `specs`.
-    /// Creates new ones before releasing old ones if replacing, using non-overlapping slots so EDID serials never clash.
+    /// Creates new ones before releasing old ones if replacing, picking the lowest free slots in `0..<8`
+    /// (spilling above 8 only if all 8 slots are genuinely still retained during rapid switches) so we
+    /// reuse stable EDID serials and never pollute `com.apple.spaces.plist` with dozens of ghost displays.
     @discardableResult
     public func create(
         specs: [SplitPaneSpec],
@@ -126,18 +140,23 @@ public final class VirtualDisplaySet {
         onTerminated: ((CGDirectDisplayID) -> Void)? = nil
     ) -> [VirtualDisplay]? {
         let old = displays
-        let usedSlots = Set(old.map(\.slot))
+        // Prune deallocated retiring displays before picking free slots.
+        liveSlotRefs = liveSlotRefs.filter { $0.value.display != nil }
+        var occupiedSlots = Set(liveSlotRefs.keys).union(old.map(\.slot))
+
         var created: [VirtualDisplay] = []
         for spec in specs {
-            while usedSlots.contains(nextSlot % 32) { nextSlot += 1 }
-            let slot = nextSlot % 32
-            nextSlot += 1
+            let slot = (0..<32).first(where: { !occupiedSlots.contains($0) }) ?? occupiedSlots.count
+            occupiedSlots.insert(slot)
             guard let vd = VirtualDisplay(spec: spec, slot: slot, wideGamut: wideGamut, onTerminated: onTerminated) else {
                 // Creation failed: drop any partially created displays and keep old intact.
                 created.removeAll()
                 return nil
             }
             created.append(vd)
+        }
+        for vd in created {
+            liveSlotRefs[vd.slot] = WeakVirtualDisplayBox(vd)
         }
         displays = created
         _ = old // explicitly released after new ones exist
@@ -152,27 +171,31 @@ public final class VirtualDisplaySet {
     }
 
     /// Waits on the main queue until every virtual display is active, unmirrored, and sized, or until `timeout`.
+    /// Captures only display IDs and target dimensions (never retaining `VirtualDisplay` instances) so superseded
+    /// displays deallocate immediately during rapid layout switches.
     public func waitUntilReady(minDelay: Double = 0.25, timeout: Double = 4.0, completion: @escaping () -> Void) {
         let start = Date()
-        let snapshot = displays
-        guard !snapshot.isEmpty else {
+        let expected: [(id: CGDirectDisplayID, w: Int, h: Int)] = displays.map {
+            ($0.displayID, $0.spec.pointWidth, $0.spec.pointHeight)
+        }
+        guard !expected.isEmpty else {
             DispatchQueue.main.async(execute: completion)
             return
         }
 
+        let snapshotIDs = expected.map(\.id)
+
         func isReady() -> Bool {
-            snapshot.allSatisfy { vd in
-                guard CGDisplayIsActive(vd.displayID) != 0,
-                      CGDisplayMirrorsDisplay(vd.displayID) == kCGNullDirectDisplay else {
+            expected.allSatisfy { item in
+                guard CGDisplayIsActive(item.id) != 0,
+                      CGDisplayMirrorsDisplay(item.id) == kCGNullDirectDisplay else {
                     return false
                 }
-                let b = CGDisplayBounds(vd.displayID)
-                return Int(b.width.rounded()) == vd.spec.pointWidth
-                    && Int(b.height.rounded()) == vd.spec.pointHeight
+                let b = CGDisplayBounds(item.id)
+                return Int(b.width.rounded()) == item.w
+                    && Int(b.height.rounded()) == item.h
             }
         }
-
-        let snapshotIDs = snapshot.map(\.displayID)
 
         func poll() {
             // Stop polling immediately if this set was superseded by a newer layout switch or teardown.
@@ -180,9 +203,9 @@ public final class VirtualDisplaySet {
             let elapsed = Date().timeIntervalSince(start)
             if isReady() || elapsed >= timeout {
                 if elapsed >= timeout {
-                    let desc = snapshot.map { vd in
-                        let b = CGDisplayBounds(vd.displayID)
-                        return "\(vd.displayID)(\(Int(b.width))x\(Int(b.height)) active=\(CGDisplayIsActive(vd.displayID)))"
+                    let desc = expected.map { item in
+                        let b = CGDisplayBounds(item.id)
+                        return "\(item.id)(\(Int(b.width))x\(Int(b.height)) active=\(CGDisplayIsActive(item.id)))"
                     }.joined(separator: ", ")
                     Log.warn("virtual displays not fully settled after \(String(format: "%.2f", elapsed))s: \(desc)")
                 } else {

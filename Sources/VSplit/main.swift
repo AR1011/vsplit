@@ -321,9 +321,19 @@ private enum CLIMode {
             while i < args.count {
                 switch args[i] {
                 case "--duration":
-                    if i + 1 < args.count, let d = Double(args[i + 1]) { duration = d; i += 1 }
+                    guard i + 1 < args.count, let d = Double(args[i + 1]), d.isFinite, d > 0 else {
+                        fputs("Invalid --duration value\n", stderr)
+                        exit(2)
+                    }
+                    duration = d
+                    i += 1
                 case "--simulate-ultrawide":
-                    if i + 1 < args.count { simSpec = parseSimSpec(args[i + 1]); i += 1 }
+                    guard i + 1 < args.count, let parsed = parseSimSpec(args[i + 1]) else {
+                        fputs("Invalid --simulate-ultrawide value (expected WxH or WxH@Hz, e.g. 5120x1440@120)\n", stderr)
+                        exit(2)
+                    }
+                    simSpec = parsed
+                    i += 1
                 case "--hidpi":
                     simHiDPI = true
                 case "--animate":
@@ -333,7 +343,8 @@ private enum CLIMode {
                 case "--synthetic-benchmark":
                     syntheticBench = true
                 default:
-                    break
+                    fputs("Unknown argument: \(args[i])\n", stderr)
+                    exit(2)
                 }
                 i += 1
             }
@@ -350,12 +361,19 @@ private enum CLIMode {
     }
 
     private static func parseSimSpec(_ str: String) -> (Int, Int, Double)? {
-        let parts = str.split(separator: "@")
-        let dims = parts[0].lowercased().split(separator: "x")
+        let parts = str.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2, !parts[0].isEmpty else { return nil }
+        let dims = parts[0].lowercased().split(separator: "x", omittingEmptySubsequences: false)
         guard dims.count == 2,
               let w = Int(dims[0]), let h = Int(dims[1]),
               w >= 640, h >= 480, w <= 16384, h <= 16384 else { return nil }
-        let hz = parts.count > 1 ? (Double(parts[1]) ?? 60.0) : 60.0
+        let hz: Double
+        if parts.count == 2 {
+            guard !parts[1].isEmpty, let parsedHz = Double(parts[1]), parsedHz.isFinite else { return nil }
+            hz = parsedHz
+        } else {
+            hz = 60.0
+        }
         guard hz >= 24.0 && hz <= 480.0 else { return nil }
         return (w, h, hz)
     }

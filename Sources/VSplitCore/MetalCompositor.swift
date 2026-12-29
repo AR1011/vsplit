@@ -93,9 +93,10 @@ public final class MetalCompositor {
     private var displaySyncEnabled: Bool
     private var transientVSync = false
     private var consecutiveDrawableTimeouts = 0
+    private var lastStallNotifySec: Double = 0
     private var stopped = false
     private var showSeamDivider: Bool
-    private var firstFrameNotified = false
+    private var presentedPaneMask: UInt64 = 0
 
     // Brief visual seam flash on activation / layout switch.
     private var flashStartSec: Double = 0
@@ -114,9 +115,10 @@ public final class MetalCompositor {
     private var statsTimer: DispatchSourceTimer?
 
     public var onStats: ((CompositorStats) -> Void)?
-    /// Fired once on the main queue when the first real captured frame is submitted.
-    public var onFirstFrame: (() -> Void)?
-    /// Fired on the main queue if `CAMetalLayer.nextDrawable()` times out repeatedly (e.g. WindowServer / Mission Control stall).
+    /// Fired on the main queue whenever one or more new panes successfully present to screen (`presentedTime > 0`).
+    /// Argument is the cumulative bitmask of panes presented so far (bit `i` = pane `i`).
+    public var onPanesPresented: ((UInt64) -> Void)?
+    /// Fired on the main queue (rate-limited while stalled) if `CAMetalLayer.nextDrawable()` times out repeatedly.
     public var onPipelineStall: (() -> Void)?
 
     public init?(
@@ -222,8 +224,10 @@ public final class MetalCompositor {
         inFlightGPUCount = 0
         transientVSync = false
         consecutiveDrawableTimeouts = 0
+        lastStallNotifySec = 0
+        presentedPaneMask = 0
         onStats = nil
-        onFirstFrame = nil
+        onPanesPresented = nil
         onPipelineStall = nil
         lock.unlock()
 
@@ -375,6 +379,18 @@ public final class MetalCompositor {
         if let delay { scheduleRender(after: delay) }
     }
 
+    /// Clears cached IOSurface -> MTLTexture entries (e.g., when capture streams are replaced) so retired
+    /// surfaces are never kept pinned in memory on mostly-static desktops.
+    public func invalidateSurfaceCache() {
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            self.surfaceCache.removeAll()
+            if let cache = self.fallbackTextureCache {
+                CVMetalTextureCacheFlush(cache, 0)
+            }
+        }
+    }
+
     /// Supplies a freshly captured IOSurface pixel buffer for `paneIndex`.
     public func submitFrame(paneIndex: Int, pixelBuffer: CVPixelBuffer, capturedSec: Double) {
         lock.lock()
@@ -389,32 +405,30 @@ public final class MetalCompositor {
         }
         submittedSeq &+= 1
         let delay = scheduleDelayLocked(cursorOnly: false)
-        var firstCallback: (() -> Void)?
-        if !firstFrameNotified {
-            firstFrameNotified = true
-            firstCallback = onFirstFrame
-        }
         lock.unlock()
 
-        if let firstCallback {
-            DispatchQueue.main.async { firstCallback() }
-        }
         if let delay {
             scheduleRender(after: delay)
         }
     }
 
     /// Must be called with `lock` held. Always uses fresh `CACurrentMediaTime()` so thread preemption never adds
-    /// negative-elapsed delay, respects in-flight GPU backpressure (preventing Mission Control / blur GPU stalls),
+    /// negative-elapsed delay, respects in-flight GPU backpressure (1 in-flight during Mission Control blurs, 2 normally),
     /// and paces draws cleanly without overshooting display refresh.
     private func scheduleDelayLocked(cursorOnly: Bool) -> Double? {
-        guard !renderScheduled, inFlightGPUCount < maxInFlightGPU else { return nil }
+        let maxFlight = transientVSync ? 1 : maxInFlightGPU
+        guard !renderScheduled, inFlightGPUCount < maxFlight else { return nil }
         renderScheduled = true
         let now = CACurrentMediaTime()
         let elapsed = max(0, now - lastRenderStartSec)
         let syncPaced = displaySyncEnabled || transientVSync
         let targetFactor: Double = (syncPaced || cursorOnly) ? 0.96 : 0.92
-        let minInterval = targetFactor / refreshRate
+        var minInterval = targetFactor / refreshRate
+        if transientVSync {
+            // Pace smoothly at 60 fps during Mission Control / Space animations (keeps cursor responsive while
+            // cutting 120-240 Hz GPU contention by 50-75%).
+            minInterval = max(minInterval, 1.0 / 60.0)
+        }
         if elapsed >= minInterval {
             return 0
         }
@@ -538,7 +552,8 @@ public final class MetalCompositor {
     private func renderFrame() {
         let now = CACurrentMediaTime()
         lock.lock()
-        if stopped || inFlightGPUCount >= maxInFlightGPU {
+        let maxFlight = transientVSync ? 1 : maxInFlightGPU
+        if stopped || inFlightGPUCount >= maxFlight {
             renderScheduled = false
             lock.unlock()
             return
@@ -546,25 +561,42 @@ public final class MetalCompositor {
         lastRenderStartSec = now
         lock.unlock()
 
+        let drawableWaitStart = CACurrentMediaTime()
         guard let drawable = layer.nextDrawable() else {
+            let nowAfterWait = CACurrentMediaTime()
+            let waitMs = (nowAfterWait - drawableWaitStart) * 1000.0
             lock.lock()
             let flashActive = flashStartSec > 0
             let hasPending = !stopped && (submittedSeq != renderedSeq || flashActive)
             droppedCount += 1
             consecutiveDrawableTimeouts += 1
-            let stallCb = (consecutiveDrawableTimeouts == 3) ? onPipelineStall : nil
-            renderScheduled = hasPending
+            let timeouts = consecutiveDrawableTimeouts
+            // Rate-limited persistent stall callback: fires at >= 3 consecutive timeouts and repeats every 2.5s
+            // while still stalled so a stall starting during Mission Control or cooldown never stops recovering.
+            var stallCb: (() -> Void)?
+            if !stopped && timeouts >= 3 && (nowAfterWait - lastStallNotifySec) >= 2.5 {
+                lastStallNotifySec = nowAfterWait
+                stallCb = onPipelineStall
+            }
+            let shouldScheduleRetry = hasPending
+            renderScheduled = shouldScheduleRetry
             lock.unlock()
+            if timeouts <= 5 || timeouts % 5 == 0 {
+                Log.warn(String(format: "metal: nextDrawable() timed out after %.0f ms (consecutive=%d)", waitMs, timeouts))
+            }
             if let stallCb {
-                Log.warn("metal: 3 consecutive nextDrawable() timeouts; notifying pipeline stall recovery")
                 DispatchQueue.main.async { stallCb() }
             }
-            if hasPending {
+            if shouldScheduleRetry {
                 renderQueue.asyncAfter(deadline: .now() + 0.016) { [weak self] in
                     self?.renderFrame()
                 }
             }
             return
+        }
+        let drawableWaitMs = (CACurrentMediaTime() - drawableWaitStart) * 1000.0
+        if drawableWaitMs > 100.0 {
+            Log.warn(String(format: "metal: nextDrawable() stalled %.0f ms", drawableWaitMs))
         }
         lock.lock()
         consecutiveDrawableTimeouts = 0
@@ -596,7 +628,6 @@ public final class MetalCompositor {
         let curTex = cursorTexture
         let curProj = cursorProjected
         let seqSnapshot = submittedSeq
-        renderedSeq = seqSnapshot
         renderScheduled = false
         lock.unlock()
 
@@ -608,17 +639,21 @@ public final class MetalCompositor {
         // Resolve all pane textures BEFORE configuring loadAction so any missing/unresolvable pane clears cleanly.
         var resolvedPanes: [(rect: CGRect, texture: MTLTexture)] = []
         resolvedPanes.reserveCapacity(buffers.count)
+        var resolvedPaneMask: UInt64 = 0
         var retainedBuffers: [CVPixelBuffer] = []
         retainedBuffers.reserveCapacity(buffers.count)
         var retainedFallback: [CVMetalTexture] = []
 
-        for (rect, maybePB) in zip(paneRectsPx, buffers) {
+        for (paneIdx, (rect, maybePB)) in zip(paneRectsPx, buffers).enumerated() {
             guard let pb = maybePB,
                   let mtlTex = resolveTexture(for: pb, retainFallback: &retainedFallback) else {
                 continue
             }
             retainedBuffers.append(pb)
             resolvedPanes.append((rect, mtlTex))
+            if paneIdx < 64 {
+                resolvedPaneMask |= (UInt64(1) << UInt64(paneIdx))
+            }
         }
 
         let rp = MTLRenderPassDescriptor()
@@ -630,14 +665,23 @@ public final class MetalCompositor {
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rp) else {
             lock.lock()
             droppedCount += 1
-            let retry = !stopped && (submittedSeq != renderedSeq || flashStartSec > 0)
-            renderScheduled = retry
+            if captureSec > 0 && (oldestPendingCaptureSec == 0 || captureSec < oldestPendingCaptureSec) {
+                oldestPendingCaptureSec = captureSec
+            }
+            let shouldRetry = !stopped && !renderScheduled && (submittedSeq != renderedSeq || flashStartSec > 0)
+            if shouldRetry {
+                renderScheduled = true
+            }
             lock.unlock()
-            if retry {
+            if shouldRetry {
                 renderQueue.asyncAfter(deadline: .now() + 0.016) { [weak self] in self?.renderFrame() }
             }
             return
         }
+        // Advance renderedSeq only after the render encoder is created so encoder failures never drop the final frame.
+        lock.lock()
+        renderedSeq = seqSnapshot
+        lock.unlock()
         enc.setRenderPipelineState(blitPipeline)
 
         let drawableW = Double(drawable.texture.width)
@@ -734,18 +778,34 @@ public final class MetalCompositor {
             guard let self else { return }
             let pt = presentedDrawable.presentedTime
             self.lock.lock()
+            var spikeMs: Double = 0
+            var newlyPresentedMask: UInt64 = 0
+            var presentedCb: ((UInt64) -> Void)?
             if pt > 0 {
                 self.presentedCount += 1
+                if resolvedPaneMask != 0 && (resolvedPaneMask & ~self.presentedPaneMask) != 0 {
+                    self.presentedPaneMask |= resolvedPaneMask
+                    newlyPresentedMask = self.presentedPaneMask
+                    presentedCb = self.onPanesPresented
+                }
                 if captureSec > 0 && pt >= captureSec {
                     let ms = (pt - captureSec) * 1000.0
                     if ms < 500.0 {
                         self.latenciesMs.append(ms)
+                    } else {
+                        spikeMs = ms
                     }
                 }
             } else {
                 self.droppedCount += 1
             }
             self.lock.unlock()
+            if let presentedCb {
+                DispatchQueue.main.async { presentedCb(newlyPresentedMask) }
+            }
+            if spikeMs >= 500.0 {
+                Log.warn(String(format: "metal: presentation latency spike %.0f ms", spikeMs))
+            }
         }
 
         lock.lock()
@@ -753,12 +813,19 @@ public final class MetalCompositor {
         lock.unlock()
 
         cmd.present(drawable)
-        cmd.addCompletedHandler { [weak self] _ in
+        cmd.addCompletedHandler { [weak self] completedCmd in
             _ = retainedBuffers
             _ = retainedFallback
+            let cmdErr = completedCmd.error
+            if let err = cmdErr {
+                Log.warn("metal: command buffer completed with error: \(err.localizedDescription)")
+            }
             guard let self else { return }
             self.lock.lock()
             if self.inFlightGPUCount > 0 { self.inFlightGPUCount -= 1 }
+            if cmdErr != nil && !self.stopped {
+                self.submittedSeq &+= 1
+            }
             let hasPending = !self.stopped && (self.submittedSeq != self.renderedSeq || self.flashStartSec > 0)
             let delay = hasPending ? self.scheduleDelayLocked(cursorOnly: false) : nil
             self.lock.unlock()

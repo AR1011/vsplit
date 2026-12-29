@@ -1,5 +1,54 @@
 import Foundation
 
+/// Optional refresh-rate ceiling for VSplit virtual displays (keeps physical monitor at its native refresh rate
+/// while reducing sustained WindowServer composition workload during Mission Control on 120-240 Hz displays).
+public enum VirtualRefreshCap: String, Codable, CaseIterable, Equatable, Sendable {
+    case native
+    case hz120
+    case hz60
+
+    public var maxHz: Double? {
+        switch self {
+        case .native: return nil
+        case .hz120: return 120.0
+        case .hz60: return 60.0
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .native: return "Match Physical Monitor"
+        case .hz120: return "Max 120 Hz"
+        case .hz60: return "Max 60 Hz"
+        }
+    }
+}
+
+/// Decodes a dictionary of display profiles entry-by-entry so one corrupted profile never discards the others.
+private struct LossyProfileDictionary: Decodable {
+    let values: [String: DisplayProfile]
+
+    private struct DynamicKey: CodingKey {
+        var stringValue: String
+        init?(stringValue: String) { self.stringValue = stringValue }
+        var intValue: Int? { nil }
+        init?(intValue: Int) { nil }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: DynamicKey.self)
+        var parsed: [String: DisplayProfile] = [:]
+        for key in container.allKeys {
+            if let profile = try? container.decode(DisplayProfile.self, forKey: key) {
+                parsed[key.stringValue] = profile
+            } else {
+                Log.warn("config: skipping malformed display profile for key '\(key.stringValue)'")
+            }
+        }
+        self.values = parsed
+    }
+}
+
 /// Per-monitor saved split profile keyed by persistent display UUID.
 public struct DisplayProfile: Codable, Equatable, Sendable {
     public var displayName: String
@@ -33,6 +82,8 @@ public struct VSplitConfig: Codable, Equatable, Sendable {
     /// Cap capture & Metal drawable pixels to the physical monitor's true native panel pixels on scaled HiDPI modes
     /// (saves ~55% GPU & ScreenCaptureKit memory bandwidth on scaled 49" monitors).
     public var matchNativePanelPixels: Bool = true
+    /// Optional refresh rate ceiling for virtual displays (e.g., 60 Hz or 120 Hz) to cut WindowServer load.
+    public var virtualRefreshCap: VirtualRefreshCap = .native
     /// Match CAMetalLayer directly to the physical monitor's ICC color profile so WindowServer skips full-screen
     /// color-matching shaders and promotes Direct-to-Display scanout on wide-gamut OLED panels.
     public var directColorScanout: Bool = false
@@ -40,7 +91,7 @@ public struct VSplitConfig: Codable, Equatable, Sendable {
     public var showSeamDivider: Bool = false
     /// Prevent the cursor from wandering onto the parked physical canvas display.
     public var cursorGuardEnabled: Bool = true
-    /// Move existing windows from the physical monitor onto their matching virtual panes on split activation (requires Accessibility).
+    /// Move existing windows from the physical monitor onto their matching virtual panes automatically (requires Accessibility).
     public var gatherWindowsOnActivate: Bool = true
     /// Show the live FPS / latency stats HUD over the split canvas.
     public var showStatsOverlay: Bool = false
@@ -50,20 +101,21 @@ public struct VSplitConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = VSplitConfig()
-        profiles = try c.decodeIfPresent([String: DisplayProfile].self, forKey: .profiles) ?? d.profiles
-        autoSplitNewUltrawides = try c.decodeIfPresent(Bool.self, forKey: .autoSplitNewUltrawides) ?? d.autoSplitNewUltrawides
-        let decodedLayout = try c.decodeIfPresent(SplitLayout.self, forKey: .defaultUltrawideLayout) ?? d.defaultUltrawideLayout
+        profiles = (try? c.decodeIfPresent(LossyProfileDictionary.self, forKey: .profiles))?.values ?? d.profiles
+        autoSplitNewUltrawides = (try? c.decodeIfPresent(Bool.self, forKey: .autoSplitNewUltrawides)) ?? d.autoSplitNewUltrawides
+        let decodedLayout = (try? c.decodeIfPresent(SplitLayout.self, forKey: .defaultUltrawideLayout)) ?? d.defaultUltrawideLayout
         defaultUltrawideLayout = decodedLayout.isSplit ? decodedLayout : d.defaultUltrawideLayout
-        customRatios = try c.decodeIfPresent([Double].self, forKey: .customRatios) ?? d.customRatios
-        displaySyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .displaySyncEnabled) ?? d.displaySyncEnabled
-        tenBitColor = try c.decodeIfPresent(Bool.self, forKey: .tenBitColor) ?? d.tenBitColor
-        lowLatencyCursor = try c.decodeIfPresent(Bool.self, forKey: .lowLatencyCursor) ?? d.lowLatencyCursor
-        matchNativePanelPixels = try c.decodeIfPresent(Bool.self, forKey: .matchNativePanelPixels) ?? d.matchNativePanelPixels
-        directColorScanout = try c.decodeIfPresent(Bool.self, forKey: .directColorScanout) ?? d.directColorScanout
-        showSeamDivider = try c.decodeIfPresent(Bool.self, forKey: .showSeamDivider) ?? d.showSeamDivider
-        cursorGuardEnabled = try c.decodeIfPresent(Bool.self, forKey: .cursorGuardEnabled) ?? d.cursorGuardEnabled
-        gatherWindowsOnActivate = try c.decodeIfPresent(Bool.self, forKey: .gatherWindowsOnActivate) ?? d.gatherWindowsOnActivate
-        showStatsOverlay = try c.decodeIfPresent(Bool.self, forKey: .showStatsOverlay) ?? d.showStatsOverlay
+        customRatios = (try? c.decodeIfPresent([Double].self, forKey: .customRatios)) ?? d.customRatios
+        displaySyncEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .displaySyncEnabled)) ?? d.displaySyncEnabled
+        tenBitColor = (try? c.decodeIfPresent(Bool.self, forKey: .tenBitColor)) ?? d.tenBitColor
+        lowLatencyCursor = (try? c.decodeIfPresent(Bool.self, forKey: .lowLatencyCursor)) ?? d.lowLatencyCursor
+        matchNativePanelPixels = (try? c.decodeIfPresent(Bool.self, forKey: .matchNativePanelPixels)) ?? d.matchNativePanelPixels
+        virtualRefreshCap = (try? c.decodeIfPresent(VirtualRefreshCap.self, forKey: .virtualRefreshCap)) ?? d.virtualRefreshCap
+        directColorScanout = (try? c.decodeIfPresent(Bool.self, forKey: .directColorScanout)) ?? d.directColorScanout
+        showSeamDivider = (try? c.decodeIfPresent(Bool.self, forKey: .showSeamDivider)) ?? d.showSeamDivider
+        cursorGuardEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .cursorGuardEnabled)) ?? d.cursorGuardEnabled
+        gatherWindowsOnActivate = (try? c.decodeIfPresent(Bool.self, forKey: .gatherWindowsOnActivate)) ?? d.gatherWindowsOnActivate
+        showStatsOverlay = (try? c.decodeIfPresent(Bool.self, forKey: .showStatsOverlay)) ?? d.showStatsOverlay
     }
 
     public static var configURL: URL {

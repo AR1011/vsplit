@@ -27,7 +27,7 @@ public final class SettingsWindowController {
         let w = NSWindow(contentViewController: host)
         w.title = "VSplit Settings"
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-        w.minSize = NSSize(width: 500, height: 480)
+        w.minSize = NSSize(width: 440, height: 420)
         w.maxSize = NSSize(width: 680, height: 1100)
         w.setContentSize(NSSize(width: 520, height: 580))
         w.center()
@@ -168,11 +168,20 @@ public struct SettingsRootView: View {
                     MiniSplitPreview(layout: customLayout, selected: true)
                         .frame(width: 110, height: 32)
                     Spacer()
-                    Button("Apply Custom Split") {
-                        manager.updateConfig { $0.customRatios = customLayout.normalizedRatios }
-                        manager.applyLayout(customLayout)
+                    let target = manager.selectedDisplay
+                    let feasible = target.map { manager.isLayoutFeasible(customLayout, for: $0) } ?? false
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Button("Apply Custom Split") {
+                            manager.updateConfig { $0.customRatios = customLayout.normalizedRatios }
+                            manager.applyLayout(customLayout)
+                        }
+                        .disabled(!feasible)
+                        if let target {
+                            Text("Target: \(target.name)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    .disabled(manager.selectedDisplay == nil)
                 }
             } header: {
                 Text("Custom Ratio")
@@ -187,6 +196,15 @@ public struct SettingsRootView: View {
                     Text("Zero-latency Metal cursor")
                     Text("Composites the pointer directly in Metal instead of capturing it through ScreenCaptureKit.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+
+                Picker("Virtual display refresh rate", selection: Binding(
+                    get: { manager.config.virtualRefreshCap },
+                    set: { val in manager.updateConfig { $0.virtualRefreshCap = val } }
+                )) {
+                    ForEach(VirtualRefreshCap.allCases, id: \.self) { cap in
+                        Text(cap.title).tag(cap)
+                    }
                 }
 
                 Toggle(isOn: Binding(

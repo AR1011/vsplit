@@ -66,12 +66,14 @@ public enum Log {
             bytesWritten = 0
         }
         if fileHandle == nil {
-            if !fm.fileExists(atPath: logURL.path) {
-                fm.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-                bytesWritten = 0
-            } else {
-                let attrs = try? fm.attributesOfItem(atPath: logURL.path)
-                let size = (attrs?[.size] as? UInt64) ?? 0
+            var st = stat()
+            if lstat(logURL.path, &st) == 0 {
+                // Refuse to follow symlinks or write to non-regular files at the log path.
+                guard (st.st_mode & S_IFMT) == S_IFREG else {
+                    return
+                }
+                chmod(logURL.path, 0o600)
+                let size = UInt64(max(0, st.st_size))
                 if size >= maxLogBytes {
                     let backup = logURL.deletingLastPathComponent().appendingPathComponent("VSplit.log.1")
                     try? fm.removeItem(at: backup)
@@ -81,6 +83,9 @@ public enum Log {
                 } else {
                     bytesWritten = size
                 }
+            } else {
+                fm.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+                bytesWritten = 0
             }
             fileHandle = try? FileHandle(forWritingTo: logURL)
             _ = try? fileHandle?.seekToEnd()

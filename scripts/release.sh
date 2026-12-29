@@ -35,8 +35,11 @@ BUILD=${BUILD:-$VERSION}
 TAG=v$VERSION
 NOTARY_PROFILE=${NOTARY_PROFILE:-vsplit-notary}
 NAME=VSplit-$VERSION
-[ $DRY = 1 ] && NAME=$NAME-dryrun
 OUT=build/release/$VERSION
+if [ $DRY = 1 ]; then
+  NAME=$NAME-dryrun
+  OUT=build/release/$VERSION-dryrun
+fi
 APP=build/VSplit.app
 DMG=$OUT/$NAME.dmg
 ZIP=$OUT/$NAME.zip
@@ -53,11 +56,13 @@ if [ $DRY = 0 ]; then
     die "notarytool profile '$NOTARY_PROFILE' not found; run xcrun notarytool store-credentials"
 fi
 
+SOURCE_SHA=""
 if [ $PUBLISH = 1 ]; then
   git remote get-url origin >/dev/null 2>&1 || die "no origin remote configured"
   [ -z "$(git status --porcelain)" ] || die "working tree has uncommitted changes"
   git fetch -q origin
-  [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || die "HEAD does not match origin/main"
+  SOURCE_SHA=$(git rev-parse HEAD)
+  [ "$SOURCE_SHA" = "$(git rev-parse origin/main)" ] || die "HEAD does not match origin/main"
   git rev-parse -q --verify "refs/tags/$TAG" >/dev/null && die "tag $TAG already exists locally"
   git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null && die "tag $TAG already exists on origin"
   REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner) || die "gh cannot read repository (check gh auth status)"
@@ -105,6 +110,7 @@ step "Create Disk Image"
 STAGE=$(mktemp -d -t vsplit-dmg)
 MNT=""
 VERIFY_MNT=""
+VERIFY_ZIP=""
 cleanup() {
   if [ -n "$MNT" ]; then
     hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -force -quiet "$MNT" 2>/dev/null || true
@@ -112,6 +118,9 @@ cleanup() {
   if [ -n "$VERIFY_MNT" ]; then
     hdiutil detach -quiet "$VERIFY_MNT" 2>/dev/null || hdiutil detach -force -quiet "$VERIFY_MNT" 2>/dev/null || true
     rmdir "$VERIFY_MNT" 2>/dev/null || true
+  fi
+  if [ -n "$VERIFY_ZIP" ]; then
+    rm -rf "$VERIFY_ZIP"
   fi
   rm -rf "$STAGE"
   rm -f "$OUT/rw.dmg" "$OUT/notarize-app.zip"
@@ -134,8 +143,16 @@ MNT=/Volumes/VSplit
 osascript >/dev/null <<'AS' || echo "release.sh: could not lay out DMG window; using Finder defaults" >&2
 with timeout of 90 seconds
   tell application "Finder"
+    repeat 20 times
+      if exists disk "VSplit" then exit repeat
+      delay 0.25
+    end repeat
     tell disk "VSplit"
       open
+      repeat 20 times
+        if exists container window then exit repeat
+        delay 0.25
+      end repeat
       set current view of container window to icon view
       set toolbar visible of container window to false
       set statusbar visible of container window to false
@@ -145,8 +162,8 @@ with timeout of 90 seconds
       set icon size of vo to 128
       set text size of vo to 13
       set background picture of vo to file ".background:background.tiff"
-      set position of item "VSplit.app" of container window to {140, 170}
-      set position of item "Applications" of container window to {400, 170}
+      set position of item "VSplit.app" of disk "VSplit" to {140, 170}
+      set position of item "Applications" of disk "VSplit" to {400, 170}
       close
       open
       delay 1
@@ -199,6 +216,17 @@ fi
 hdiutil detach -quiet "$VERIFY_MNT" || hdiutil detach -force -quiet "$VERIFY_MNT"
 rmdir "$VERIFY_MNT"
 VERIFY_MNT=""
+
+VERIFY_ZIP=$(mktemp -d -t vsplit-zip)
+ditto -x -k "$ZIP" "$VERIFY_ZIP"
+[ -d "$VERIFY_ZIP/VSplit.app" ] || die "ZIP missing VSplit.app"
+codesign --verify --strict --deep "$VERIFY_ZIP/VSplit.app"
+if [ $DRY = 0 ]; then
+  xcrun stapler validate -q "$VERIFY_ZIP/VSplit.app"
+fi
+rm -rf "$VERIFY_ZIP"
+VERIFY_ZIP=""
+
 (cd "$OUT" && shasum -a 256 "$NAME.dmg" "$NAME.zip" >SHA256SUMS)
 cat "$OUT/SHA256SUMS"
 
@@ -230,6 +258,7 @@ if [ $YES = 0 ]; then
   read -r -p "Publish $TAG to $REPO? [y/N] " ans
   [ "$ans" = y ] || [ "$ans" = Y ] || { echo "not published; artifacts in $OUT"; exit 0; }
 fi
-git tag -a "$TAG" -m "VSplit $VERSION"
+[ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ] || die "HEAD moved during build (expected $SOURCE_SHA)"
+git tag -a "$TAG" "$SOURCE_SHA" -m "VSplit $VERSION"
 git push -q origin "$TAG"
 gh release create "$TAG" "$DMG" "$ZIP" "$OUT/SHA256SUMS" -R "$REPO" --verify-tag --title "VSplit $VERSION" --notes-file "$NOTES"

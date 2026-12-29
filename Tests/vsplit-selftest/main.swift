@@ -365,6 +365,85 @@ runTest("Clamshell-to-lid-open avoids overlapping built-in display at (0,0)") {
     check(v0.maxY == macbookPrimary.minY && v1.maxY == macbookPrimary.minY, "virtual displays sit flush above built-in display")
     check(!TopologyPlanner.overlapsOrSharesEdge(parked, macbookPrimary), "parked physical does not touch built-in display")
     check(!TopologyPlanner.overlapsOrSharesEdge(parked, v0) && !TopologyPlanner.overlapsOrSharesEdge(parked, v1), "parked physical does not touch virtuals")
+
+    // Lid-open when macOS places MacBook built-in display at (3416, 0) overlapping a 3-way split's right pane:
+    // V0 must stay anchored at (0, 0), virtuals stay strictly contiguous, and MacBook moves cleanly below with zero overlap.
+    let split3 = CGRect(x: 0, y: 0, width: 5120, height: 1440)
+    let macbookSide = CGRect(x: 3416, y: 0, width: 1512, height: 982)
+    let arr3 = TopologyPlanner.planArrangement(
+        physicalFrame: split3,
+        virtualSizes: [CGSize(width: 1704, height: 1440), CGSize(width: 1712, height: 1440), CGSize(width: 1704, height: 1440)],
+        otherDisplayFrames: [macbookSide]
+    )
+    let allOrigins3 = arr3.virtualOrigins + arr3.adjustedOtherOrigins
+    check(allOrigins3.contains(where: { abs($0.x) < 1 && abs($0.y) < 1 }), "at least one display occupies primary origin (0,0)")
+    check(arr3.virtualOrigins == [CGPoint(x: 0, y: 0), CGPoint(x: 1704, y: 0), CGPoint(x: 3416, y: 0)], "3-way virtuals contiguous from (0,0)")
+    check(arr3.adjustedOtherOrigins.count == 1, "adjusted MacBook origin returned")
+    let adjustedMacBook = CGRect(origin: arr3.adjustedOtherOrigins[0], size: macbookSide.size)
+    check(adjustedMacBook.minY == 1440, "MacBook placed cleanly below virtual row")
+    let parked3 = CGRect(origin: arr3.parkedPhysicalOrigin, size: split3.size)
+    check(!TopologyPlanner.overlapsOrSharesEdge(parked3, adjustedMacBook), "parked physical does not touch adjusted MacBook")
+    for (o, w) in zip(arr3.virtualOrigins, [1704.0, 1712.0, 1704.0]) {
+        let vf = CGRect(origin: o, size: CGSize(width: w, height: 1440))
+        check(!vf.intersects(adjustedMacBook), "no virtual overlaps adjusted MacBook")
+        check(!TopologyPlanner.overlapsOrSharesEdge(parked3, vf), "parked physical does not touch virtual")
+    }
+
+    // Multi-monitor collision counterexample: MacBook overlaps virtual union at (3416, 0) while a second
+    // stationary monitor ALREADY occupies (1804, 1440) directly below the center of the virtual union.
+    let existingBelow = CGRect(x: 1804, y: 1440, width: 1512, height: 982)
+    let arrMulti = TopologyPlanner.planArrangement(
+        physicalFrame: split3,
+        virtualSizes: [CGSize(width: 1704, height: 1440), CGSize(width: 1712, height: 1440), CGSize(width: 1704, height: 1440)],
+        otherDisplayFrames: [macbookSide, existingBelow]
+    )
+    check(arrMulti.adjustedOtherOrigins.count == 2, "two adjusted other origins returned")
+    let rVirtuals = zip(arrMulti.virtualOrigins, [1704.0, 1712.0, 1704.0]).map { CGRect(origin: $0, size: CGSize(width: $1, height: 1440)) }
+    let rMacBook = CGRect(origin: arrMulti.adjustedOtherOrigins[0], size: macbookSide.size)
+    let rExisting = CGRect(origin: arrMulti.adjustedOtherOrigins[1], size: existingBelow.size)
+    let rParked = CGRect(origin: arrMulti.parkedPhysicalOrigin, size: split3.size)
+    let allRects = rVirtuals + [rMacBook, rExisting, rParked]
+    check(allRects.contains(where: { abs($0.minX) < 1 && abs($0.minY) < 1 }), "multi-monitor arrangement anchors (0,0)")
+    check(rExisting.origin == existingBelow.origin, "stationary monitor stays put")
+    for i in 0..<allRects.count {
+        for j in (i + 1)..<allRects.count {
+            check(!allRects[i].intersects(allRects[j]), "multi-monitor displays \(i) and \(j) are pairwise disjoint")
+        }
+    }
+}
+
+runTest("Mission Control Dock window classifier rejects transparent and tiny windows") {
+    check(!WindowGather.isMissionControlDockWindow(owner: "Dock", name: "", layer: 20, alpha: 0.0, bounds: CGRect(x: 0, y: -1, width: 1, height: 1)), "rejects transparent 1x1 Dock window at y=-1")
+    check(!WindowGather.isMissionControlDockWindow(owner: "Dock", name: "", layer: 20, alpha: 0.0, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)), "rejects transparent full-screen Dock window")
+    check(!WindowGather.isMissionControlDockWindow(owner: "Dock", name: "", layer: 20, alpha: 1.0, bounds: CGRect(x: 0, y: 1360, width: 1400, height: 80)), "rejects normal bottom Dock bar")
+    check(WindowGather.isMissionControlDockWindow(owner: "Dock", name: "", layer: 18, alpha: 1.0, bounds: CGRect(x: 0, y: -1, width: 2560, height: 1440)), "accepts visible Mission Control backdrop at y=-1")
+    check(WindowGather.isMissionControlDockWindow(owner: "Dock", name: "Mission Control", layer: 20, alpha: 1.0, bounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)), "accepts named Mission Control window")
+    check(!WindowGather.isMissionControlDockWindow(owner: "Finder", name: "Mission Control", layer: 0, alpha: 1.0, bounds: CGRect(x: 0, y: 0, width: 1200, height: 800)), "rejects non-Dock window")
+}
+
+runTest("Strict SplitLayout parsing rejects malformed or tiny ratios") {
+    check(SplitLayout.parse("50/bad/50") == nil, "rejects malformed middle component")
+    check(SplitLayout.parse("95/5") == nil, "rejects <=5% ratio instead of collapsing to single")
+    check(SplitLayout.parse("5/45/50") == nil, "rejects 3-way with <=5% ratio instead of altering pane count")
+    check(SplitLayout.parse("50//50") == nil, "rejects empty component")
+    check(SplitLayout.parse("nan/50") == nil, "rejects non-finite NaN component")
+    check(SplitLayout.parse("30/40/30")?.paneCount == 3, "accepts valid 3-way custom layout")
+}
+
+runTest("VSplitConfig lossy profile decoding and virtualRefreshCap round-trip") {
+    let rawJSON = """
+    {
+      "profiles": {
+        "GOOD-UUID": { "displayName": "Ultrawide", "autoSplit": true, "layout": { "even3": {} } },
+        "BAD-UUID": { "displayName": 12345, "layout": "corrupted" }
+      },
+      "virtualRefreshCap": "hz60"
+    }
+    """.data(using: .utf8)!
+    let decoded = try! JSONDecoder().decode(VSplitConfig.self, from: rawJSON)
+    check(decoded.profiles.count == 1, "preserves valid profile when another profile is corrupted")
+    check(decoded.profiles["GOOD-UUID"]?.layout == .even3, "valid profile decoded intact")
+    check(decoded.virtualRefreshCap == .hz60, "virtualRefreshCap decodes hz60")
 }
 
 runTest("UpdateChecker semver comparison and strict release URL validation") {
@@ -377,11 +456,16 @@ runTest("UpdateChecker semver comparison and strict release URL validation") {
     check(!UpdateChecker.isNewer("0.2.0", than: "0.2.0"), "equal is not newer")
     check(!UpdateChecker.isNewer("0.1.9", than: "0.2.0"), "older is not newer")
 
-    check(UpdateChecker.validatedReleaseURL("https://github.com/AR1011/vsplit/releases/tag/v0.2.1") != nil, "accepts official GitHub release URL")
-    check(UpdateChecker.validatedReleaseURL("http://github.com/AR1011/vsplit/releases/tag/v0.2.1") == nil, "rejects http scheme")
+    check(UpdateChecker.validatedReleaseURL("https://github.com/AR1011/vsplit/releases/tag/v0.2.4") != nil, "accepts official GitHub release tag URL")
+    check(UpdateChecker.validatedReleaseURL("https://github.com/AR1011/vsplit/releases/latest") != nil, "accepts official releases/latest URL")
+    check(UpdateChecker.validatedReleaseURL("http://github.com/AR1011/vsplit/releases/tag/v0.2.4") == nil, "rejects http scheme")
     check(UpdateChecker.validatedReleaseURL("file:///Applications/Calculator.app") == nil, "rejects file scheme")
-    check(UpdateChecker.validatedReleaseURL("https://evil.example.com/AR1011/vsplit/releases") == nil, "rejects untrusted host")
-    check(UpdateChecker.validatedReleaseURL("https://github.com/other/repo/releases") == nil, "rejects other repo")
+    check(UpdateChecker.validatedReleaseURL("https://evil.example.com/AR1011/vsplit/releases/tag/v0.2.4") == nil, "rejects untrusted host")
+    check(UpdateChecker.validatedReleaseURL("https://github.com/other/repo/releases/tag/v0.2.4") == nil, "rejects other repo")
+    check(UpdateChecker.validatedReleaseURL("https://github.com/AR1011/vsplit/../../other/repo") == nil, "rejects path traversal")
+    check(UpdateChecker.validatedReleaseURL("https://github.com:8443/AR1011/vsplit/releases/tag/v0.2.4") == nil, "rejects nonstandard port")
+    check(UpdateChecker.validatedReleaseURL("https://user@github.com/AR1011/vsplit/releases/tag/v0.2.4") == nil, "rejects embedded credentials")
+    check(UpdateChecker.validatedReleaseURL("https://github.com/AR1011/vsplit/issues/1") == nil, "rejects non-release path")
 }
 
 runTest("WindowGather detects stranded windows on parked physical display accurately") {
