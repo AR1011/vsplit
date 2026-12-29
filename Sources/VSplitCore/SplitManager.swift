@@ -158,6 +158,9 @@ public final class SplitManager: ObservableObject {
     private var lastAuditTickAt: Date = .distantPast
     private var lastMissionControlActive = false
     private var lastStallRecoveryAt: Date = .distantPast
+    private let metricsSampler = SystemMetricsSampler()
+    private var lastPerfHeartbeatAt: Date = .distantPast
+    private var lastPerfSpikeAt: Date = .distantPast
     private var activeActivityToken: NSObjectProtocol?
     private var isShutDown = false
 
@@ -490,7 +493,7 @@ public final class SplitManager: ObservableObject {
         trackedPhysicalID = display.displayID
         trackedPhysicalUUID = display.uuid
         state = .activating(displayUUID: display.uuid, displayName: display.name, layout: layout)
-        Log.info("activating \(layout.shortTitle) on '\(display.name)' (id=\(display.displayID) \(display.resolutionSummary) virtHz=\(Int(effectiveVirtualHz.rounded())))")
+        Log.info("activating \(layout.shortTitle) on '\(display.name)' (id=\(display.displayID) \(display.resolutionSummary) virtHz=\(Int(effectiveVirtualHz.rounded())) direct=\(config.useDirectSurfaceCompositor) sync=\(config.displaySyncEnabled) adaptive=\(config.adaptivePanePacing) cursor=\(config.lowLatencyCursor) matchNative=\(config.matchNativePanelPixels) tenBit=\(config.tenBitColor))")
 
         stopCaptureAndCanvas()
 
@@ -985,6 +988,9 @@ public final class SplitManager: ObservableObject {
         let pipeTok = pipelineToken
         paneFailureCounts.removeAll()
         firstPresentedFlashed = false
+        lastPerfHeartbeatAt = .distantPast
+        lastPerfSpikeAt = .distantPast
+        _ = metricsSampler.sample()
         let expectedPaneMask: UInt64 = info.panes.count >= 64
             ? UInt64.max
             : ((UInt64(1) << UInt64(info.panes.count)) - 1)
@@ -1009,6 +1015,7 @@ public final class SplitManager: ObservableObject {
                 if self.stats != newStats {
                     self.stats = newStats
                 }
+                self.logPerformanceMetricsIfNeeded(newStats)
             }
         }
         // Cancel the blackout watchdog ONLY after every pane has actually resolved a texture and presented to screen.
@@ -1459,11 +1466,65 @@ public final class SplitManager: ObservableObject {
         applyMissionControlState(active: true, info: info, trigger: reason)
     }
 
-    private func applyMissionControlState(active: Bool, info: ActiveSplitInfo, trigger: String) {
+    private func logPerformanceMetricsIfNeeded(_ s: CompositorStats) {
+        guard env.registerSystemObservers, !isSystemPaused else { return }
+        let maxPaneFPS = s.paneFPS.max() ?? 0
+        let isActive = s.compositeFPS >= 1.0
+            || maxPaneFPS >= 1.0
+            || s.cursorCommitsPerSec >= 1.0
+            || s.maxCommitMs >= 8.0
+            || s.p95LatencyMs >= 25.0
+        guard isActive else { return }
+
+        let now = Date()
+        let isLagSpike = s.p95LatencyMs >= 25.0
+            || s.maxLatencyMs >= 45.0
+            || s.maxCommitMs >= 10.0
+            || s.droppedFrames > 0
+            || s.coalescedFrames >= 10
+            || (s.refreshRate >= 90.0 && !lastMissionControlActive && s.compositeFPS >= 5.0 && s.compositeFPS < 45.0 && maxPaneFPS >= 5.0)
+
+        let shouldLogSpike = isLagSpike && now.timeIntervalSince(lastPerfSpikeAt) >= 4.0
+        let shouldLogHeartbeat = !shouldLogSpike && now.timeIntervalSince(lastPerfHeartbeatAt) >= 15.0
+        guard shouldLogSpike || shouldLogHeartbeat else { return }
+
+        if shouldLogSpike {
+            lastPerfSpikeAt = now
+        }
+        lastPerfHeartbeatAt = now
+
+        let sys = metricsSampler.sample()
+        let paneStr = s.paneFPS.map { String(Int($0.rounded())) }.joined(separator: ",")
+        let targetStr = paneTargetRefreshRates.map { String(Int($0.rounded())) }.joined(separator: ",")
+        let msg = String(
+            format: "backend=%@ comp=%.1ffps panes=[%@] targetHz=[%@] lat=%.1f/%.1f/%.1fms commitMax=%.1fms coalesced=%d drop=%d cur=%.0f/s mc=%@ %@",
+            s.backend.rawValue,
+            s.compositeFPS,
+            paneStr,
+            targetStr,
+            s.medianLatencyMs,
+            s.p95LatencyMs,
+            s.maxLatencyMs,
+            s.maxCommitMs,
+            s.coalescedFrames,
+            s.droppedFrames,
+            s.cursorCommitsPerSec,
+            lastMissionControlActive ? "true" : "false",
+            sys.compactLogSummary
+        )
+        if shouldLogSpike {
+            Log.warn("perf-spike: \(msg)")
+        } else {
+            Log.info("perf: \(msg)")
+        }
+    }
+
+    private func applyMissionControlState(active: Bool, info: ActiveSplitInfo, trigger: String, detail: String? = nil) {
         guard active != lastMissionControlActive else { return }
         lastMissionControlActive = active
         if active {
-            Log.info("mission control: active (\(trigger)); pacing capture & compositor at 60 fps")
+            let detailSuffix = detail.map { " \($0)" } ?? ""
+            Log.info("mission control: active (\(trigger)\(detailSuffix)); pacing capture at 60 fps")
             WindowGather.cancelPendingMigrations()
             cursorOverlay.wakePolling()
             compositor?.setTransientVSync(true)
@@ -1520,7 +1581,7 @@ public final class SplitManager: ObservableObject {
 
     private func handleAuditResult(_ audit: WindowGather.PhysicalDisplayAudit, info: ActiveSplitInfo) {
         let effectiveMC = audit.missionControlActive || Date() < missionControlHoldUntil
-        applyMissionControlState(active: effectiveMC, info: info, trigger: "window-audit")
+        applyMissionControlState(active: effectiveMC, info: info, trigger: "window-audit", detail: audit.missionControlTrigger)
 
         // Don't move windows mid-Mission-Control animation; rescue them as soon as Mission Control exits.
         guard !effectiveMC else { return }

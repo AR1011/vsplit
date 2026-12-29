@@ -589,6 +589,13 @@ public enum WindowGather {
     public struct PhysicalDisplayAudit: Equatable, Sendable {
         public let strandedApps: [StrandedApp]
         public let missionControlActive: Bool
+        public let missionControlTrigger: String?
+
+        public init(strandedApps: [StrandedApp], missionControlActive: Bool, missionControlTrigger: String? = nil) {
+            self.strandedApps = strandedApps
+            self.missionControlActive = missionControlActive
+            self.missionControlTrigger = missionControlTrigger
+        }
     }
 
     private struct PaneTarget: Sendable {
@@ -698,6 +705,7 @@ public enum WindowGather {
 
         let count = CFArrayGetCount(cfList)
         var missionControl = false
+        var missionControlTrigger: String? = nil
         var seenPIDs = Set<pid_t>()
         var stranded: [StrandedApp] = []
 
@@ -719,6 +727,26 @@ public enum WindowGather {
                 let name = cfString(dict, cfWindowNameKey)
                 if isMissionControlDockWindow(owner: owner, name: name, layer: layer, alpha: alpha, bounds: rect) {
                     missionControl = true
+                    if missionControlTrigger == nil {
+                        let safeName: String
+                        if name.isEmpty {
+                            safeName = "<empty>"
+                        } else if name == "Mission Control" || name == "Spaces" {
+                            safeName = name
+                        } else {
+                            safeName = "<named:\(name.count)>"
+                        }
+                        missionControlTrigger = String(
+                            format: "layer=%d alpha=%.2f name=%@ bounds=(%d,%d %dx%d)",
+                            layer,
+                            alpha,
+                            safeName,
+                            Int(rect.minX.rounded()),
+                            Int(rect.minY.rounded()),
+                            Int(rect.width.rounded()),
+                            Int(rect.height.rounded())
+                        )
+                    }
                 }
                 continue
             }
@@ -742,7 +770,11 @@ public enum WindowGather {
         }
 
         stranded.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        return PhysicalDisplayAudit(strandedApps: stranded, missionControlActive: missionControl)
+        return PhysicalDisplayAudit(
+            strandedApps: stranded,
+            missionControlActive: missionControl,
+            missionControlTrigger: missionControlTrigger
+        )
     }
 
     /// Fast (<0.1 ms), zero-Accessibility, zero-bridging check verifying whether `pid` currently owns any visible window

@@ -92,6 +92,9 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
     // Telemetry (protected by `lock`)
     private var paneFrameCounts: [Int]
     private var presentedCount = 0
+    private var coalescedCount = 0
+    private var cursorCommitCount = 0
+    private var maxCommitMs: Double = 0
     private var latenciesMs: [Double] = []
     private var lastStatsTimeSec = CACurrentMediaTime()
     private var statsTimer: DispatchSourceTimer?
@@ -294,10 +297,8 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
 
     public func setTransientVSync(_ active: Bool) {
         lock.withLock { transientVSync = active }
-        let hz = Float(active ? min(refreshRate, 60.0) : max(30.0, min(240.0, refreshRate)))
-        DispatchQueue.main.async { [weak self] in
-            self?.displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: hz, preferred: hz)
-        }
+        // Keep DirectSurfaceCompositor at native refresh rate so the hardware cursor stays smooth even during
+        // Mission Control (ScreenCaptureKit already paces pane capture to 60 fps while Mission Control is active).
     }
 
     public func setShowSeamDivider(_ show: Bool) {
@@ -454,6 +455,9 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             lock.unlock()
             return
         }
+        if pendingBuffers[paneIndex] != nil {
+            coalescedCount += 1
+        }
         pendingBuffers[paneIndex] = pixelBuffer
         paneFrameCounts[paneIndex] += 1
         if oldestPendingCaptureSec == 0 || capturedSec < oldestPendingCaptureSec {
@@ -496,10 +500,10 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             guard hasWork else { return .none }
 
             if enforcePacing {
-                // Coalesce commits to <= display refresh rate (or <= 60 Hz during Mission Control) so high-polling
-                // mice (240-1000 Hz) and multi-pane SCK bursts never flood CARenderServer with back-to-back Mach IPC.
-                let targetHz = transientVSync ? min(refreshRate, 60.0) : refreshRate
-                let minInterval = 0.94 / targetHz
+                // Coalesce commits to <= display refresh rate so high-polling mice (240-1000 Hz) and multi-pane
+                // SCK bursts never flood CARenderServer with back-to-back Mach IPC, while keeping the hardware cursor
+                // at native refresh rate even when SCK capture is paced during Mission Control.
+                let minInterval = 0.94 / refreshRate
                 let elapsed = max(0, now - lastCommitSec)
                 if elapsed < minInterval {
                     if !pacedRetryScheduled {
@@ -554,6 +558,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             }
             return
         case .commit(let mask, let buffers, let capSec, let imgDirty, let img, let posDirty, let proj, let bounds, _):
+            let commitStartSec = CACurrentMediaTime()
             var presentedMaskUpdate: UInt64 = 0
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -594,8 +599,16 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             CATransaction.flush()
 
             let commitDoneSec = CACurrentMediaTime()
+            let commitDurationMs = max(0, (commitDoneSec - commitStartSec) * 1000.0)
+            let hadCursorUpdate = imgDirty || posDirty
             let presentedUpdate = presentedMaskUpdate
             let (newlyPresented, cb): (UInt64, ((UInt64) -> Void)?) = lock.withLock {
+                if commitDurationMs > maxCommitMs {
+                    maxCommitMs = commitDurationMs
+                }
+                if hadCursorUpdate {
+                    cursorCommitCount += 1
+                }
                 if presentedUpdate != 0 {
                     presentedCount += 1
                     if capSec > 0 && commitDoneSec >= capSec {
@@ -652,9 +665,16 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             let sorted = latenciesMs.sorted()
             let med = sorted.isEmpty ? 0 : sorted[sorted.count / 2]
             let p95 = sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
+            let maxLat = sorted.last ?? 0
+            let maxCommit = maxCommitMs
+            let coalesced = coalescedCount
+            let curRate = Double(cursorCommitCount) / dt
             let cb = onStats
 
             presentedCount = 0
+            coalescedCount = 0
+            cursorCommitCount = 0
+            maxCommitMs = 0
             paneFrameCounts = Array(repeating: 0, count: paneFrameCounts.count)
             latenciesMs.removeAll(keepingCapacity: true)
 
@@ -664,7 +684,11 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
                     paneFPS: pFPS,
                     medianLatencyMs: med,
                     p95LatencyMs: p95,
+                    maxLatencyMs: maxLat,
+                    maxCommitMs: maxCommit,
                     droppedFrames: 0,
+                    coalescedFrames: coalesced,
+                    cursorCommitsPerSec: curRate,
                     resolutionPx: canvasSizePx,
                     refreshRate: refreshRate,
                     backend: .direct

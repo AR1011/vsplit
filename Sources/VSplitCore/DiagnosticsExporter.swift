@@ -15,21 +15,14 @@ public enum DiagnosticsExporter {
     ) -> String {
         let pi = ProcessInfo.processInfo
         var out: [String] = []
+        let sysMetrics = SystemMetricsSampler().sample()
 
-        #if arch(arm64)
-        let arch = "arm64"
-        #elseif arch(x86_64)
-        let arch = "x86_64"
-        #else
-        let arch = "unknown"
-        #endif
-
-        let ramGB = Int((Double(pi.physicalMemory) / 1_073_741_824.0).rounded())
         out.append("VSplit Diagnostics Report (redacted)")
         out.append("====================================")
         out.append("Version:      v\(UpdateChecker.currentVersion)")
         out.append("macOS:        \(pi.operatingSystemVersionString)")
-        out.append("Hardware:     \(arch), \(pi.activeProcessorCount) cores, \(ramGB) GB RAM")
+        out.append("Hardware:     \(SystemMetricsSampler.hardwareSummary())")
+        out.append("System:       \(sysMetrics.compactLogSummary)")
         out.append("Permissions:  ScreenRecording=\(manager.hasScreenRecording) Accessibility=\(manager.hasAccessibility)")
         out.append("State:        \(describeState(manager.state))")
         out.append("")
@@ -76,7 +69,7 @@ public enum DiagnosticsExporter {
         if case .active(let info) = manager.state {
             out.append("Active Split Session:")
             out.append("  layout=\(info.layout.shortTitle) target=\"\(info.physical.name)\" (id=\(info.physical.displayID))")
-            out.append("  backend=\(manager.activeCompositorBackend.rawValue) compositeFPS=\(String(format: "%.1f", manager.stats.compositeFPS)) medianMs=\(String(format: "%.2f", manager.stats.medianLatencyMs)) p95Ms=\(String(format: "%.2f", manager.stats.p95LatencyMs)) dropped=\(manager.stats.droppedFrames)")
+            out.append("  backend=\(manager.activeCompositorBackend.rawValue) compositeFPS=\(String(format: "%.1f", manager.stats.compositeFPS)) lat=\(String(format: "%.1f/%.1f/%.1f", manager.stats.medianLatencyMs, manager.stats.p95LatencyMs, manager.stats.maxLatencyMs))ms commitMax=\(String(format: "%.1f", manager.stats.maxCommitMs))ms coalesced=\(manager.stats.coalescedFrames) dropped=\(manager.stats.droppedFrames) cur=\(Int(manager.stats.cursorCommitsPerSec.rounded()))/s")
             let targets = manager.paneTargetRefreshRates
             for (idx, pane) in info.panes.enumerated() {
                 let vid: CGDirectDisplayID = idx < info.virtualDisplayIDs.count ? info.virtualDisplayIDs[idx] : 0

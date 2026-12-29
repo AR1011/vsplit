@@ -17,7 +17,11 @@ public struct CompositorStats: Equatable, Sendable {
     public let paneFPS: [Double]
     public let medianLatencyMs: Double
     public let p95LatencyMs: Double
+    public let maxLatencyMs: Double
+    public let maxCommitMs: Double
     public let droppedFrames: Int
+    public let coalescedFrames: Int
+    public let cursorCommitsPerSec: Double
     public let resolutionPx: CGSize
     public let refreshRate: Double
     public let backend: CompositorBackend
@@ -27,7 +31,11 @@ public struct CompositorStats: Equatable, Sendable {
         paneFPS: [Double],
         medianLatencyMs: Double,
         p95LatencyMs: Double,
+        maxLatencyMs: Double = 0,
+        maxCommitMs: Double = 0,
         droppedFrames: Int,
+        coalescedFrames: Int = 0,
+        cursorCommitsPerSec: Double = 0,
         resolutionPx: CGSize,
         refreshRate: Double,
         backend: CompositorBackend = .direct
@@ -36,7 +44,11 @@ public struct CompositorStats: Equatable, Sendable {
         self.paneFPS = paneFPS
         self.medianLatencyMs = medianLatencyMs
         self.p95LatencyMs = p95LatencyMs
+        self.maxLatencyMs = maxLatencyMs
+        self.maxCommitMs = maxCommitMs
         self.droppedFrames = droppedFrames
+        self.coalescedFrames = coalescedFrames
+        self.cursorCommitsPerSec = cursorCommitsPerSec
         self.resolutionPx = resolutionPx
         self.refreshRate = refreshRate
         self.backend = backend
@@ -47,7 +59,11 @@ public struct CompositorStats: Equatable, Sendable {
         paneFPS: [],
         medianLatencyMs: 0,
         p95LatencyMs: 0,
+        maxLatencyMs: 0,
+        maxCommitMs: 0,
         droppedFrames: 0,
+        coalescedFrames: 0,
+        cursorCommitsPerSec: 0,
         resolutionPx: .zero,
         refreshRate: 60,
         backend: .direct
@@ -1116,7 +1132,11 @@ public final class MetalCompositor: DisplayCompositor {
             paneFPS: pFPS,
             medianLatencyMs: med,
             p95LatencyMs: p95,
+            maxLatencyMs: sorted.last ?? 0,
+            maxCommitMs: 0,
             droppedFrames: dropped,
+            coalescedFrames: 0,
+            cursorCommitsPerSec: 0,
             resolutionPx: canvasSizePx,
             refreshRate: refreshRate,
             backend: .metal

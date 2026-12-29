@@ -528,6 +528,18 @@ runTest("DiagnosticsExporter redacts user paths, IPs, hostnames, Team IDs, app n
     check(redacted.contains("displayA=<uuid-1> displayB=<uuid-2> repeatA=<uuid-1>"), "UUIDs pseudonymized consistently")
 }
 
+runTest("SystemMetricsSampler collects hardware summary and live telemetry cleanly") {
+    let hw = SystemMetricsSampler.hardwareSummary()
+    check(!hw.isEmpty && hw.contains("cores") && hw.contains("GB RAM"), "hardware summary formatted cleanly")
+    let sampler = SystemMetricsSampler()
+    let s1 = sampler.sample()
+    let s2 = sampler.sample()
+    check(s1.vsplitFootprintMB > 0, "reports positive memory footprint MB")
+    check(!s1.thermalState.isEmpty, "reports thermal state")
+    check(s2.vsplitCPUPct >= 0 && s2.vsplitCPUPct <= 1000, "CPU percentage bounded")
+    check(s2.compactLogSummary.contains("vsCPU=") && s2.compactLogSummary.contains("ram=") && s2.compactLogSummary.contains("thermal="), "compact summary includes key fields")
+}
+
 // MARK: - SplitManager Async Lifecycle Tests (Lightweight Mocks)
 
 private final class MockVirtualDisplay: VirtualDisplayHandle {

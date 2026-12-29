@@ -134,7 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        Log.info("VSplit starting (pid=\(ProcessInfo.processInfo.processIdentifier))")
+        Log.info("VSplit v\(UpdateChecker.currentVersion) starting (pid=\(ProcessInfo.processInfo.processIdentifier), \(SystemMetricsSampler.hardwareSummary()), macOS \(ProcessInfo.processInfo.operatingSystemVersionString))")
 
         installMainMenu()
 
