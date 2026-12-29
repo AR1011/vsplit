@@ -666,7 +666,8 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
                     p95LatencyMs: p95,
                     droppedFrames: 0,
                     resolutionPx: canvasSizePx,
-                    refreshRate: refreshRate
+                    refreshRate: refreshRate,
+                    backend: .direct
                 ),
                 cb
             )

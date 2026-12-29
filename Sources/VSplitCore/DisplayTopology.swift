@@ -185,7 +185,7 @@ public enum TopologyPlanner {
 
 /// Applies and restores macOS CoreGraphics display arrangements, handles temporary lock-screen promotion,
 /// and optionally migrates windows onto virtual panes on a background queue.
-public final class DisplayTopology {
+public final class DisplayTopology: DisplayTopologyManaging {
     private var savedPhysicalOrigin: CGPoint?
     private var savedPhysicalUUID: String?
     private var savedPhysicalMode: CGDisplayMode?
@@ -218,7 +218,7 @@ public final class DisplayTopology {
     /// Follow up ~0.35s later with `applySplitArrangement`, which atomically un-mirrors `physical` and restores its
     /// full saved ultrawide display mode, leaving `physical` with a single fresh, empty Space behind `CanvasWindow`.
     @discardableResult
-    public func beginSpaceEvacuation(physical: PhysicalDisplay, onto primaryVirtual: VirtualDisplay) -> Bool {
+    public func beginSpaceEvacuation(physical: PhysicalDisplay, onto primaryVirtual: any VirtualDisplayHandle) -> Bool {
         guard savedPhysicalMode != nil else { return false }
 
         var activeIDs = [CGDirectDisplayID](repeating: 0, count: 32)
@@ -281,7 +281,7 @@ public final class DisplayTopology {
     @discardableResult
     public func applySplitArrangement(
         physical: PhysicalDisplay,
-        virtuals: [VirtualDisplay]
+        virtuals: [any VirtualDisplayHandle]
     ) -> Bool {
         guard !virtuals.isEmpty else { return false }
         promotedForLock = false
@@ -407,7 +407,7 @@ public final class DisplayTopology {
     /// non-overlapping with the parked physical display, and the physical display is still un-mirrored at its
     /// full pre-split width/height.
     public func areVirtualsOrderedCorrectly(
-        virtuals: [VirtualDisplay],
+        virtuals: [any VirtualDisplayHandle],
         physicalID: CGDirectDisplayID,
         expectedPhysicalSize: CGSize? = nil
     ) -> Bool {
@@ -448,7 +448,7 @@ public final class DisplayTopology {
     /// Returns `true` if no promotion was needed or promotion succeeded; returns `false` if skipped (asleep) or failed
     /// so the caller can schedule a deferred retry on display wake.
     @discardableResult
-    public func promotePhysicalForLockIfNeeded(physicalID: CGDirectDisplayID, virtuals: [VirtualDisplay]) -> Bool {
+    public func promotePhysicalForLockIfNeeded(physicalID: CGDirectDisplayID, virtuals: [any VirtualDisplayHandle]) -> Bool {
         if promotedForLock { return true }
         let mainID = CGMainDisplayID()
         guard virtuals.contains(where: { $0.displayID == mainID }) else { return true }
@@ -818,7 +818,7 @@ public enum WindowGather {
     ///   and raises them; when nil, maps each window spatially by its previous position on the ultrawide.
     public static func migrateWindowsAsync(
         fromPhysical physicalID: CGDirectDisplayID,
-        into virtuals: [VirtualDisplay],
+        into virtuals: [any VirtualDisplayHandle],
         onlyPIDs: Set<pid_t>? = nil,
         preferredPaneIndex: Int? = nil,
         completion: ((Int) -> Void)? = nil

@@ -1,10 +1,16 @@
+import AppKit
 import CoreGraphics
+import CoreVideo
 import Foundation
+import QuartzCore
 import VSplitCore
 
+@MainActor
 private var failures = 0
+@MainActor
 private var passed = 0
 
+@MainActor
 private func check(_ condition: @autoclosure () -> Bool, _ message: String, file: StaticString = #file, line: UInt = #line) {
     if condition() {
         passed += 1
@@ -14,13 +20,15 @@ private func check(_ condition: @autoclosure () -> Bool, _ message: String, file
     }
 }
 
-private func runTest(_ name: String, _ body: () throws -> Void) {
-    do {
-        try body()
-        print("  ok  \(name)")
-    } catch {
-        failures += 1
-        fputs("FAIL \(name): threw \(error)\n", stderr)
+private func runTest(_ name: String, _ body: @MainActor () throws -> Void) {
+    MainActor.assumeIsolated {
+        do {
+            try body()
+            print("  ok  \(name)")
+        } catch {
+            failures += 1
+            fputs("FAIL \(name): threw \(error)\n", stderr)
+        }
     }
 }
 
@@ -487,5 +495,567 @@ runTest("WindowGather detects stranded windows on parked physical display accura
     check(!WindowGather.isDesktopBackdrop(appName: "Finder", role: "AXWindow", subrole: "AXStandardWindow", title: "Documents", frame: CGRect(x: 5300, y: 1600, width: 900, height: 600), physicalBounds: phys), "real Finder window rescued")
 }
 
-print("Result: \(passed) assertions passed, \(failures) failed.")
-exit(failures == 0 ? 0 : 1)
+// MARK: - Diagnostics Redaction & Report Tests
+
+runTest("DiagnosticsExporter redacts user paths, IPs, hostnames, Team IDs, app names, and pseudonymizes UUIDs") {
+    let sample = """
+    2026-12-29 12:00:00.000 [INFO] config: failed to decode /Users/alice/Library/Application Support/VSplit/config.json
+    2026-12-29 12:00:01.000 [INFO] window gather: moved 'Private Banking App' -> VSplit Left
+    2026-12-29 12:00:02.000 [INFO] window gather: exiting full-screen for 'SecretVideoPlayer' trapped on parked physical display
+    2026-12-29 12:00:03.000 [INFO] updater: verified VSplit 0.2.7 (Team AB12CD34EF, SHA-256 ok, Gatekeeper ok)
+    2026-12-29 12:00:04.000 [INFO] host=Alices-MacBook-Pro.local ip=192.168.1.42 user=alice full=Alice Smith
+    2026-12-29 12:00:05.000 [INFO] displayA=11111111-2222-3333-4444-555555555555 displayB=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE repeatA=11111111-2222-3333-4444-555555555555
+    """
+    let redacted = DiagnosticsExporter.redact(
+        sample,
+        username: "alice",
+        fullName: "Alice Smith",
+        homeDirectory: "/Users/alice",
+        hostNames: ["Alices-MacBook-Pro.local"]
+    )
+    check(!redacted.contains("/Users/alice"), "home path redacted")
+    check(redacted.contains("/Users/<redacted>/Library/Application Support/VSplit/config.json"), "preserves relative config path")
+    check(!redacted.contains("Private Banking App"), "window gather moved app name redacted")
+    check(!redacted.contains("SecretVideoPlayer"), "window gather fullscreen app name redacted")
+    check(redacted.contains("window gather: moved '<app>' -> VSplit Left"), "preserves pane destination")
+    check(!redacted.contains("AB12CD34EF"), "Team ID redacted")
+    check(redacted.contains("Team <redacted>"), "Team ID placeholder present")
+    check(!redacted.contains("Alices-MacBook-Pro.local"), "hostname redacted")
+    check(!redacted.contains("192.168.1.42"), "IPv4 redacted")
+    check(!redacted.contains("Alice Smith"), "full name redacted")
+    check(!redacted.contains("11111111-2222-3333-4444-555555555555"), "raw UUID A redacted")
+    check(!redacted.contains("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"), "raw UUID B redacted")
+    check(redacted.contains("displayA=<uuid-1> displayB=<uuid-2> repeatA=<uuid-1>"), "UUIDs pseudonymized consistently")
+}
+
+// MARK: - SplitManager Async Lifecycle Tests (Lightweight Mocks)
+
+private final class MockVirtualDisplay: VirtualDisplayHandle {
+    let spec: SplitPaneSpec
+    let slot: Int
+    let displayID: CGDirectDisplayID
+    var selectBestModeCalls = 0
+
+    init(spec: SplitPaneSpec, slot: Int, displayID: CGDirectDisplayID) {
+        self.spec = spec
+        self.slot = slot
+        self.displayID = displayID
+    }
+
+    func selectBestMode() {
+        selectBestModeCalls += 1
+    }
+}
+
+private final class MockVirtualDisplaySet: VirtualDisplayManaging {
+    var handles: [any VirtualDisplayHandle] = []
+    var shouldFailNextCreate = false
+    var readyDelay: Double = 0.01
+    var nextDisplayID: CGDirectDisplayID = 5000
+    var createCalls = 0
+    var destroyCalls = 0
+    var lastTerminatedCallback: ((CGDirectDisplayID) -> Void)?
+    private var nextSlot = 0
+
+    @discardableResult
+    func createHandles(
+        specs: [SplitPaneSpec],
+        wideGamut: Bool,
+        onTerminated: ((CGDirectDisplayID) -> Void)?
+    ) -> [any VirtualDisplayHandle]? {
+        createCalls += 1
+        if shouldFailNextCreate {
+            shouldFailNextCreate = false
+            return nil
+        }
+        let oldSlots = Set(handles.map(\.slot))
+        var occupied = oldSlots
+        var created: [MockVirtualDisplay] = []
+        for spec in specs {
+            let slot = (0..<32).first(where: { !occupied.contains($0) }) ?? nextSlot
+            occupied.insert(slot)
+            nextSlot = max(nextSlot, slot + 1)
+            let id = nextDisplayID
+            nextDisplayID += 1
+            created.append(MockVirtualDisplay(spec: spec, slot: slot, displayID: id))
+        }
+        handles = created
+        lastTerminatedCallback = onTerminated
+        return created
+    }
+
+    func destroyAll() {
+        if !handles.isEmpty {
+            destroyCalls += 1
+            handles.removeAll()
+        }
+    }
+
+    func waitUntilReady(minDelay: Double, timeout: Double, completion: @escaping () -> Void) {
+        let snapshotIDs = handles.map(\.displayID)
+        let delay = max(readyDelay, minDelay)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.handles.map(\.displayID) == snapshotIDs else { return }
+            completion()
+        }
+    }
+}
+
+private final class MockTopology: DisplayTopologyManaging {
+    var wasPromotedForLock = false
+    var shouldFailArrangement = false
+    var shouldFailEvacuation = false
+    var shouldFailLockPromotion = false
+    var evacuationCalls = 0
+    var applyCalls = 0
+    var promoteCalls = 0
+    var restoreCalls = 0
+    var lastRestoredDisplayID: CGDirectDisplayID?
+
+    func capturePhysicalModeIfNeeded(for physical: PhysicalDisplay, updateExisting: Bool) {}
+
+    @discardableResult
+    func beginSpaceEvacuation(physical: PhysicalDisplay, onto primaryVirtual: any VirtualDisplayHandle) -> Bool {
+        evacuationCalls += 1
+        return !shouldFailEvacuation
+    }
+
+    @discardableResult
+    func applySplitArrangement(physical: PhysicalDisplay, virtuals: [any VirtualDisplayHandle]) -> Bool {
+        applyCalls += 1
+        if shouldFailArrangement { return false }
+        wasPromotedForLock = false
+        return true
+    }
+
+    func areVirtualsOrderedCorrectly(
+        virtuals: [any VirtualDisplayHandle],
+        physicalID: CGDirectDisplayID,
+        expectedPhysicalSize: CGSize?
+    ) -> Bool {
+        true
+    }
+
+    @discardableResult
+    func promotePhysicalForLockIfNeeded(physicalID: CGDirectDisplayID, virtuals: [any VirtualDisplayHandle]) -> Bool {
+        promoteCalls += 1
+        if shouldFailLockPromotion { return false }
+        wasPromotedForLock = true
+        return true
+    }
+
+    @discardableResult
+    func restorePhysicalOrigin(displayID: CGDirectDisplayID, forceClear: Bool) -> Bool {
+        restoreCalls += 1
+        lastRestoredDisplayID = displayID
+        wasPromotedForLock = false
+        return true
+    }
+}
+
+private final class MockCompositor: DisplayCompositor {
+    let rootLayer = CALayer()
+    var onStats: ((CompositorStats) -> Void)?
+    var onPanesPresented: ((UInt64) -> Void)?
+    var onPipelineStall: (() -> Void)?
+
+    var invalidateCacheCalls = 0
+    var forceRedrawCalls = 0
+    var clearToBlackCalls = 0
+    var stopCalls = 0
+    var seamFlashCalls = 0
+
+    func submitFrame(paneIndex: Int, pixelBuffer: CVPixelBuffer, capturedSec: Double) {}
+    func invalidateSurfaceCache() { invalidateCacheCalls += 1 }
+    func setDisplaySyncEnabled(_ enabled: Bool) {}
+    func setTransientVSync(_ active: Bool) {}
+    func setShowSeamDivider(_ show: Bool) {}
+    func triggerSeamFlash() { seamFlashCalls += 1 }
+    func forceRedraw() { forceRedrawCalls += 1 }
+    func clearToBlack() { clearToBlackCalls += 1 }
+    func updateCursorShape(_ snapshot: CursorShapeSnapshot) {}
+    func updateCursorPosition(_ projected: CursorCanvasProjector.ProjectedCursor) {}
+    func clearMetalCursor() {}
+    func updateRootLayout(bounds: CGRect, scale: CGFloat) {}
+    func stop() {
+        stopCalls += 1
+        onStats = nil
+        onPanesPresented = nil
+        onPipelineStall = nil
+    }
+}
+
+@MainActor
+private final class MockCanvasWindow: CanvasWindowControlling {
+    var syncCalls = 0
+    var hideAndCloseCalls = 0
+    var displayLinkAttachCalls = 0
+    func syncToPhysicalScreen() { syncCalls += 1 }
+    func setOverlayView(_ view: NSView?) {}
+    func updateCursorShape(_ snapshot: CursorShapeSnapshot) {}
+    func updateCursorPosition(_ projected: CursorCanvasProjector.ProjectedCursor, canvasSizePx: CGSize) {}
+    func clearCursorLayer() {}
+    func attachDisplayLinkIfSupported(to compositor: any DisplayCompositor) { displayLinkAttachCalls += 1 }
+    func hideAndClose() { hideAndCloseCalls += 1 }
+}
+
+private final class MockPaneCapture: PaneCaptureControlling {
+    let paneIndex: Int
+    let refreshRate: Double
+    var onFrame: ((Int, CVPixelBuffer, Double) -> Void)?
+    var onFirstCompleteFrame: ((Int) -> Void)?
+    var onPermissionDenied: (() -> Void)?
+    var onStopped: ((Int, Error?) -> Void)?
+    var onConfigRestoreFailed: ((Int) -> Void)?
+
+    var startCalls = 0
+    var stopCalls = 0
+    var throttledFPSHistory: [Double?] = []
+    var currentThrottledFPS: Double?
+
+    init(paneIndex: Int, refreshRate: Double, initialThrottledFPS: Double?) {
+        self.paneIndex = paneIndex
+        self.refreshRate = refreshRate
+        self.currentThrottledFPS = initialThrottledFPS
+        self.throttledFPSHistory.append(initialThrottledFPS)
+    }
+
+    func start() { startCalls += 1 }
+    func stop() {
+        stopCalls += 1
+        onFrame = nil
+        onFirstCompleteFrame = nil
+        onPermissionDenied = nil
+        onStopped = nil
+        onConfigRestoreFailed = nil
+    }
+    func setThrottledFPS(_ fps: Double?) {
+        currentThrottledFPS = fps
+        throttledFPSHistory.append(fps)
+    }
+}
+
+@MainActor
+private final class SplitTestHarness {
+    let display: PhysicalDisplay
+    let virtuals = MockVirtualDisplaySet()
+    let topology = MockTopology()
+    var compositors: [MockCompositor] = []
+    var canvases: [MockCanvasWindow] = []
+    var captures: [MockPaneCapture] = []
+    var failNextCompositor = false
+    var physicalOnline = true
+    var virtualsActive = true
+    var screenRecordingGranted = true
+
+    let manager: SplitManager
+
+    init(
+        config: VSplitConfig = VSplitConfig(),
+        timing: SplitTiming = SplitTiming(
+            readyMinDelay: 0.01,
+            readyTimeout: 0.5,
+            spaceEvacuationDelay: 0.015,
+            firstFrameWatchdogTimeout: 0.5,
+            stallRecoveryCooldown: 0.04,
+            captureRetryFirstDelay: 0.01,
+            captureRetryStepDelay: 0.02,
+            captureRetryWindow: 5.0,
+            wakeResumeDelay: 0.02,
+            unlockResumeDelay: 0.02,
+            wakeMissingRetryDelay: 0.03,
+            lockPromotionRetryDelay: 0.02,
+            postActivationVerifyDelay: 0.02,
+            postActivationSecondVerifyDelay: 0.04,
+            postResumeVerifyDelay: 0.02,
+            postDeactivateRefreshDelay: 0.01,
+            paneFocusHysteresisDelay: 0.02
+        )
+    ) {
+        let disp = PhysicalDisplay(
+            displayID: 100,
+            uuid: "11111111-2222-3333-4444-555555555555",
+            name: "Ultrawide 49 OLED",
+            vendorID: 0x10AC,
+            modelID: 0x4900,
+            serialNumber: 1,
+            isBuiltIn: false,
+            bounds: CGRect(x: 0, y: 0, width: 5120, height: 1440),
+            pointWidth: 5120,
+            pointHeight: 1440,
+            pixelWidth: 5120,
+            pixelHeight: 1440,
+            nativePixelWidth: 5120,
+            nativePixelHeight: 1440,
+            backingScale: 1,
+            refreshRate: 120,
+            sizeInMillimeters: CGSize(width: 1190, height: 335)
+        )
+        self.display = disp
+        let srgb = CGColorSpaceCreateDeviceRGB()
+
+        // Temporary bootstrap env; closures capture self weakly after super/init.
+        var env = SplitRuntimeEnvironment.live
+        env.registerSystemObservers = false
+        env.enableCursorTrackers = false
+        env.enableActivityAssertion = false
+        env.persistConfig = false
+        env.timing = timing
+
+        // Use a box so closures can capture the harness before `manager` finishes init.
+        let box = HarnessRefBox()
+        env.hasScreenRecording = { box.harness?.screenRecordingGranted ?? true }
+        env.hasAccessibility = { false }
+        env.requestScreenRecording = {}
+        env.enumeratePhysicalDisplays = { _ in
+            guard let h = box.harness, h.physicalOnline else { return [] }
+            return [h.display]
+        }
+        env.isDisplayOnline = { _ in box.harness?.physicalOnline ?? true }
+        env.isDisplayActive = { _ in box.harness?.virtualsActive ?? true }
+        env.displayColorSpace = { _ in srgb }
+        env.makeVirtualDisplaySet = { [virtuals] in virtuals }
+        env.makeTopology = { [topology] in topology }
+        env.makeCompositor = { _, _, _, _, _ in
+            guard let h = box.harness else { return nil }
+            if h.failNextCompositor {
+                h.failNextCompositor = false
+                return nil
+            }
+            let comp = MockCompositor()
+            h.compositors.append(comp)
+            return comp
+        }
+        env.makeCanvasWindow = { _, _ in
+            let win = MockCanvasWindow()
+            box.harness?.canvases.append(win)
+            return win
+        }
+        env.makePaneCapture = { vd, _, _, _, throttle in
+            let cap = MockPaneCapture(paneIndex: vd.spec.index, refreshRate: vd.spec.refreshRate, initialThrottledFPS: throttle)
+            box.harness?.captures.append(cap)
+            return cap
+        }
+
+        self.manager = SplitManager(config: config, environment: env)
+        box.harness = self
+        self.manager.refreshDisplays()
+    }
+
+    var latestCompositor: MockCompositor? { compositors.last }
+
+    @discardableResult
+    func pump(until timeout: TimeInterval = 0.8, condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+        }
+        return condition()
+    }
+
+    func sleepRunLoop(_ duration: TimeInterval) {
+        let deadline = Date().addingTimeInterval(duration)
+        while Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+        }
+    }
+}
+
+@MainActor
+private final class HarnessRefBox {
+    weak var harness: SplitTestHarness?
+}
+
+runTest("SplitManager rapid layout switches coalesce cleanly and isolate stale generations") {
+    var cfg = VSplitConfig()
+    cfg.adaptivePanePacing = true
+    let h = SplitTestHarness(config: cfg)
+    h.virtuals.readyDelay = 0.025
+
+    // Fire 4 overlapping layout activations back-to-back before earlier readiness/evacuation callbacks complete.
+    h.manager.activate(display: h.display, layout: .even2, saveProfile: true)
+    h.manager.activate(display: h.display, layout: .wideLeft, saveProfile: true)
+    h.manager.activate(display: h.display, layout: .even3, saveProfile: true)
+    h.manager.activate(display: h.display, layout: .quad2x2, saveProfile: true)
+
+    let becameActive = h.pump(until: 1.0) {
+        if case .active(let info) = h.manager.state {
+            return info.layout == .quad2x2
+        }
+        return false
+    }
+    check(becameActive, "rapid switches settled on final quad2x2 layout")
+    if case .active(let info) = h.manager.state {
+        check(info.panes.count == 4, "quad2x2 has 4 active panes")
+        check(Set(h.virtuals.handles.map(\.slot)).count == 4, "all 4 active virtual displays occupy distinct EDID slots")
+        check(h.manager.activeCompositorBackend == .direct, "reports Direct compositor backend")
+        check(h.manager.paneTargetRefreshRates == [120, 60, 60, 60], "adaptive pane pacing keeps active pane 0 at 120Hz and caps panes 1-3 at 60Hz")
+        check(h.compositors.count == 1, "stale generations never spawned intermediate compositors")
+        check(h.captures.count == 4, "only final 4 capture streams started")
+    }
+    h.latestCompositor?.onPanesPresented?(0b1111)
+    h.sleepRunLoop(0.05)
+
+    // Verify DiagnosticsExporter includes backend, per-pane targetHz, and redacts raw UUIDs.
+    let report = DiagnosticsExporter.generateReport(manager: h.manager, logLines: ["2026-12-29 12:00:00.000 [INFO] test /Users/bob/file"])
+    check(report.contains("backend=Direct"), "diagnostics report contains Direct backend")
+    check(report.contains("targetHz=120") && report.contains("targetHz=60"), "diagnostics report contains per-pane target Hz")
+    check(!report.contains("11111111-2222-3333-4444-555555555555"), "diagnostics report redacts display UUID")
+    check(!report.contains("/Users/bob"), "diagnostics report redacts log user path")
+
+    h.manager.shutdown()
+}
+
+runTest("SplitManager sleep -> lock -> display wake -> unlock performs deferred lock promotion and clean resume") {
+    let h = SplitTestHarness()
+    h.manager.activate(display: h.display, layout: .even2, saveProfile: true)
+    check(h.pump(until: 1.0) { h.manager.state.isActive }, "initial 50/50 split activated")
+    h.latestCompositor?.onPanesPresented?(0b11)
+    h.sleepRunLoop(0.02)
+
+    let prevApplyCalls = h.topology.applyCalls
+    let prevCompositors = h.compositors.count
+
+    // 1. Display sleeps -> capture/compositor/canvas stop, virtual displays stay alive.
+    h.manager.handlePauseEvent(.displaySleep)
+    check(h.manager.state.isActive, "session stays .active while paused for display sleep")
+    check(h.compositors.last?.stopCalls == 1, "compositor stopped on display sleep")
+    check(h.canvases.last?.hideAndCloseCalls == 1, "canvas hidden and closed on display sleep")
+    check(h.virtuals.destroyCalls == 0, "virtual displays preserved across sleep")
+
+    // 2. Screen locks while display is asleep -> lock promotion is deferred (`isPendingLockPromotion == true`).
+    h.manager.handlePauseEvent(.screenLock)
+    check(h.topology.promoteCalls == 0, "does not attempt CoreGraphics lock promotion while display is asleep")
+    check(h.manager.isPendingLockPromotion, "records pendingLockPromotion for display wake")
+
+    // 3. Display wakes while screen is STILL locked -> promotes physical display for loginwindow without restarting capture.
+    h.manager.handleResumeEvent(.displayWake)
+    check(h.topology.promoteCalls == 1, "deferred lock promotion ran on display wake while locked")
+    check(h.topology.wasPromotedForLock, "topology recorded lock promotion")
+    check(!h.manager.isPendingLockPromotion, "pendingLockPromotion cleared after promotion")
+    h.sleepRunLoop(0.05)
+    check(h.compositors.count == prevCompositors, "does not restart compositor while screen is still locked")
+
+    // 4. User unlocks -> re-applies split topology and restarts capture + compositor cleanly.
+    h.manager.handleResumeEvent(.screenUnlock)
+    let resumed = h.pump(until: 1.0) { h.compositors.count == prevCompositors + 1 }
+    check(resumed, "compositor restarted after unlock")
+    check(h.topology.applyCalls > prevApplyCalls, "split topology re-applied after lock promotion")
+    check(!h.topology.wasPromotedForLock, "lock promotion cleared after split arrangement re-applied")
+    check(h.manager.state.isActive, "split remains active after unlock")
+    h.latestCompositor?.onPanesPresented?(0b11)
+    h.manager.shutdown()
+}
+
+runTest("SplitManager stall recovery escalates Stage 1 -> Stage 2 -> Stage 3 and resets on frame recovery") {
+    let h = SplitTestHarness()
+    h.manager.activate(display: h.display, layout: .even2, saveProfile: false)
+    check(h.pump(until: 1.0) { h.manager.state.isActive }, "split activated for stall test")
+    h.latestCompositor?.onPanesPresented?(0b11)
+    h.sleepRunLoop(0.02)
+
+    // Stage 1: stall triggers canvas sync + redraw + capture stream refresh (no compositor rebuild).
+    let capturesBefore = h.captures.count
+    h.latestCompositor?.onPipelineStall?()
+    check(h.pump(until: 0.5) { h.captures.count == capturesBefore + 2 }, "Stage 1 stall restarted capture streams in-place")
+    check(h.compositors.count == 1, "Stage 1 stall did not rebuild compositor")
+    check((h.latestCompositor?.forceRedrawCalls ?? 0) >= 1, "Stage 1 stall triggered forceRedraw")
+
+    // Presenting frames resets stall attempt counter so a later stall starts back at Stage 1 instead of Stage 2.
+    h.latestCompositor?.onPanesPresented?(0b11)
+    h.sleepRunLoop(0.06) // > stallRecoveryCooldown (0.04s)
+    let capturesAfterReset = h.captures.count
+    h.latestCompositor?.onPipelineStall?()
+    check(h.pump(until: 0.5) { h.captures.count == capturesAfterReset + 2 }, "post-recovery stall restarted at Stage 1")
+    check(h.compositors.count == 1, "post-recovery stall did not jump to Stage 2")
+
+    // Stage 2: persistent stall without presented frames rebuilds compositor + canvas after cooldown.
+    h.sleepRunLoop(0.06)
+    h.latestCompositor?.onPipelineStall?()
+    check(h.pump(until: 0.5) { h.compositors.count == 2 }, "Stage 2 stall rebuilt compositor")
+    check(h.canvases.count == 2, "Stage 2 stall rebuilt canvas window")
+    check(h.manager.state.isActive, "remains active after Stage 2 rebuild")
+
+    // Stage 3: stall persisting across rebuild cleanly deactivates and restores physical monitor.
+    h.sleepRunLoop(0.06)
+    h.latestCompositor?.onPipelineStall?()
+    let deactivated = h.pump(until: 0.5) {
+        if case .error = h.manager.state { return true }
+        return false
+    }
+    check(deactivated, "Stage 3 persistent stall deactivated with error state")
+    check(h.virtuals.handles.isEmpty, "Stage 3 destroyed virtual displays")
+    check(h.topology.restoreCalls >= 1, "Stage 3 restored physical display origin")
+    h.manager.shutdown()
+}
+
+runTest("SplitManager creation, topology, compositor failure, and blackout watchdog roll back cleanly") {
+    // 1. Virtual display creation failure -> rolls back cleanly without persisting profile.
+    let h1 = SplitTestHarness()
+    h1.virtuals.shouldFailNextCreate = true
+    h1.manager.activate(display: h1.display, layout: .even2, saveProfile: true)
+    if case .error = h1.manager.state {
+        check(true, "virtual display failure sets .error state")
+    } else {
+        check(false, "expected .error state on virtual display creation failure")
+    }
+    check(h1.topology.restoreCalls == 1, "virtual display failure restores physical origin")
+    check(h1.manager.config.profiles[h1.display.uuid] == nil, "does not persist profile on failed creation")
+    h1.manager.shutdown()
+
+    // 2. Topology arrangement failure -> destroys virtuals and restores physical origin.
+    let h2 = SplitTestHarness()
+    h2.topology.shouldFailArrangement = true
+    h2.manager.activate(display: h2.display, layout: .even2, saveProfile: true)
+    check(h2.pump(until: 0.8) {
+        if case .error = h2.manager.state { return true }
+        return false
+    }, "topology failure sets .error state")
+    check(h2.virtuals.handles.isEmpty, "topology failure destroys virtual displays")
+    check(h2.topology.restoreCalls >= 1, "topology failure restores physical origin")
+    check(h2.manager.config.profiles[h2.display.uuid] == nil, "does not persist profile on topology failure")
+    h2.manager.shutdown()
+
+    // 3. Pipeline restart compositor failure (e.g. switching Direct -> Metal fails) -> full rollback.
+    let h3 = SplitTestHarness()
+    h3.manager.activate(display: h3.display, layout: .even2, saveProfile: false)
+    check(h3.pump(until: 0.8) { h3.manager.state.isActive }, "initial split active before pipeline restart test")
+    h3.latestCompositor?.onPanesPresented?(0b11)
+    h3.failNextCompositor = true
+    h3.manager.updateConfig { $0.useDirectSurfaceCompositor = false }
+    if case .error = h3.manager.state {
+        check(true, "failed pipeline restart transitions to .error")
+    } else {
+        check(false, "expected .error when compositor rebuild fails")
+    }
+    check(h3.virtuals.handles.isEmpty, "failed pipeline restart destroys virtual displays")
+    check(h3.topology.restoreCalls >= 1, "failed pipeline restart restores physical display")
+    h3.manager.shutdown()
+
+    // 4. Blackout watchdog fires when panes never present frames -> auto-deactivates safely.
+    var watchdogTiming = SplitTiming.live
+    watchdogTiming.readyMinDelay = 0.01
+    watchdogTiming.spaceEvacuationDelay = 0.01
+    watchdogTiming.firstFrameWatchdogTimeout = 0.08
+    watchdogTiming.postActivationVerifyDelay = 0.02
+    watchdogTiming.postActivationSecondVerifyDelay = 0.04
+    watchdogTiming.postDeactivateRefreshDelay = 0.01
+    let h4 = SplitTestHarness(timing: watchdogTiming)
+    h4.manager.activate(display: h4.display, layout: .even2, saveProfile: false)
+    check(h4.pump(until: 0.5) { h4.manager.state.isActive }, "split initially active before watchdog fires")
+    // Deliberately never call onPanesPresented -> watchdog should deactivate automatically.
+    let watchdogFired = h4.pump(until: 0.5) {
+        if case .error = h4.manager.state { return true }
+        return false
+    }
+    check(watchdogFired, "blackout watchdog deactivated session when panes failed to present")
+    check(h4.virtuals.handles.isEmpty, "blackout watchdog destroyed virtual displays")
+    check(h4.topology.restoreCalls >= 1, "blackout watchdog restored physical display")
+    h4.manager.shutdown()
+}
+
+MainActor.assumeIsolated {
+    print("Result: \(passed) assertions passed, \(failures) failed.")
+    exit(failures == 0 ? 0 : 1)
+}

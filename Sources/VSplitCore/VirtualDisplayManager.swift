@@ -4,7 +4,7 @@ import Foundation
 
 /// A single live virtual display backed by Apple's private CGVirtualDisplay SPI.
 /// The display stays attached to WindowServer for the lifetime of this object.
-public final class VirtualDisplay {
+public final class VirtualDisplay: VirtualDisplayHandle {
     public let spec: SplitPaneSpec
     public let slot: Int
     private let display: CGVirtualDisplay
@@ -121,13 +121,23 @@ private final class WeakVirtualDisplayBox {
 }
 
 /// Manages a set of live virtual displays for the active split session.
-public final class VirtualDisplaySet {
+public final class VirtualDisplaySet: VirtualDisplayManaging {
     public private(set) var displays: [VirtualDisplay] = []
+    public var handles: [any VirtualDisplayHandle] { displays }
     /// Tracks every VirtualDisplay still alive in memory (including ones retiring during rapid switches)
     /// so we never reuse an EDID slot while a previous VirtualDisplay using that slot is still live.
     private var liveSlotRefs: [Int: WeakVirtualDisplayBox] = [:]
 
     public init() {}
+
+    @discardableResult
+    public func createHandles(
+        specs: [SplitPaneSpec],
+        wideGamut: Bool = false,
+        onTerminated: ((CGDirectDisplayID) -> Void)? = nil
+    ) -> [any VirtualDisplayHandle]? {
+        create(specs: specs, wideGamut: wideGamut, onTerminated: onTerminated)
+    }
 
     /// Creates virtual displays matching `specs`.
     /// Creates new ones before releasing old ones if replacing, picking the lowest free slots in `0..<8`

@@ -7,7 +7,7 @@ import ScreenCaptureKit
 
 /// Captures one virtual display via ScreenCaptureKit as zero-copy IOSurface-backed pixel buffers.
 /// All mutable lifecycle state (`cancelled`, `stream`, callbacks) is synchronized by `stateLock`.
-public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, PaneCaptureControlling, @unchecked Sendable {
     public let paneIndex: Int
     public let displayID: CGDirectDisplayID
     public let pixelWidth: Int

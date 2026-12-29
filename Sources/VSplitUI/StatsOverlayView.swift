@@ -7,7 +7,7 @@ public final class PassthroughHostingView<Content: View>: NSHostingView<Content>
     public override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-/// Compact floating HUD showing real-time FPS, capture-to-glass latency, and virtual display geometry.
+/// Compact floating HUD showing scanout backend, real-time FPS, per-pane refresh targets, capture-to-glass latency, and canvas geometry.
 public struct StatsOverlayView: View {
     @ObservedObject var manager: SplitManager
 
@@ -29,6 +29,16 @@ public struct StatsOverlayView: View {
                                 .font(.system(size: 11, weight: .semibold))
                         }
 
+                        Text(manager.activeCompositorBackend.rawValue)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(manager.activeCompositorBackend == .direct ? Color.mint : Color.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule()
+                                    .fill(Color.white.opacity(0.10))
+                            )
+
                         Divider().frame(height: 12).overlay(Color.white.opacity(0.2))
 
                         Text(String(format: "%.0f fps", manager.stats.compositeFPS))
@@ -40,13 +50,11 @@ public struct StatsOverlayView: View {
                                 .foregroundStyle(.white.opacity(0.85))
                         }
 
-                        if !manager.stats.paneFPS.isEmpty {
-                            let paneStr = manager.stats.paneFPS.enumerated()
-                                .map { "D\($0.offset + 1) \(Int($0.element.rounded()))" }
-                                .joined(separator: " · ")
-                            Text(paneStr)
+                        let paneSummary = formattedPaneRates(info: info)
+                        if !paneSummary.isEmpty {
+                            Text(paneSummary)
                                 .monospacedDigit()
-                                .foregroundStyle(.white.opacity(0.7))
+                                .foregroundStyle(.white.opacity(0.75))
                         }
 
                         let resW = manager.stats.resolutionPx.width > 0 ? Int(manager.stats.resolutionPx.width) : info.physical.pixelWidth
@@ -71,5 +79,19 @@ public struct StatsOverlayView: View {
             Spacer()
         }
         .allowsHitTesting(false)
+    }
+
+    private func formattedPaneRates(info: ActiveSplitInfo) -> String {
+        let targets = manager.paneTargetRefreshRates
+        let measured = manager.stats.paneFPS
+        let count = max(info.panes.count, measured.count)
+        guard count > 0 else { return "" }
+        return (0..<count).map { idx in
+            let targetHz = Int((idx < targets.count ? targets[idx] : (idx < info.panes.count ? info.panes[idx].refreshRate : manager.stats.refreshRate)).rounded())
+            if idx < measured.count {
+                return "D\(idx + 1) \(Int(measured[idx].rounded()))/\(targetHz)Hz"
+            }
+            return "D\(idx + 1) \(targetHz)Hz"
+        }.joined(separator: " · ")
     }
 }

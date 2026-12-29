@@ -5,7 +5,13 @@ import IOSurface
 import Metal
 import QuartzCore
 
-/// Live rendering telemetry emitted once per second by MetalCompositor.
+/// Rendering backend currently driving the physical monitor canvas.
+public enum CompositorBackend: String, Equatable, Sendable {
+    case direct = "Direct"
+    case metal = "Metal"
+}
+
+/// Live rendering telemetry emitted once per second by the active compositor.
 public struct CompositorStats: Equatable, Sendable {
     public let compositeFPS: Double
     public let paneFPS: [Double]
@@ -14,6 +20,7 @@ public struct CompositorStats: Equatable, Sendable {
     public let droppedFrames: Int
     public let resolutionPx: CGSize
     public let refreshRate: Double
+    public let backend: CompositorBackend
 
     public init(
         compositeFPS: Double,
@@ -22,7 +29,8 @@ public struct CompositorStats: Equatable, Sendable {
         p95LatencyMs: Double,
         droppedFrames: Int,
         resolutionPx: CGSize,
-        refreshRate: Double
+        refreshRate: Double,
+        backend: CompositorBackend = .direct
     ) {
         self.compositeFPS = compositeFPS
         self.paneFPS = paneFPS
@@ -31,6 +39,7 @@ public struct CompositorStats: Equatable, Sendable {
         self.droppedFrames = droppedFrames
         self.resolutionPx = resolutionPx
         self.refreshRate = refreshRate
+        self.backend = backend
     }
 
     public static let empty = CompositorStats(
@@ -40,7 +49,8 @@ public struct CompositorStats: Equatable, Sendable {
         p95LatencyMs: 0,
         droppedFrames: 0,
         resolutionPx: .zero,
-        refreshRate: 60
+        refreshRate: 60,
+        backend: .direct
     )
 }
 
@@ -1108,7 +1118,8 @@ public final class MetalCompositor: DisplayCompositor {
             p95LatencyMs: p95,
             droppedFrames: dropped,
             resolutionPx: canvasSizePx,
-            refreshRate: refreshRate
+            refreshRate: refreshRate,
+            backend: .metal
         )
         if let cb {
             DispatchQueue.main.async { cb(stats) }

@@ -64,6 +64,7 @@ public struct SettingsRootView: View {
     @State private var customSplit1: Double = 0.60
     @State private var customSplit2: Double = 0.50
     @State private var customSplit4: Double = 0.52
+    @State private var copiedDiagnostics: Bool = false
     private let previewMode: Bool
 
     public init(manager: SplitManager, previewLaunchAtLogin: Bool? = nil) {
@@ -406,11 +407,24 @@ public struct SettingsRootView: View {
                 }
 
                 HStack {
-                    Text("Diagnostics log")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Diagnostics")
+                            .font(.system(size: 12))
+                        Text("Copies redacted topology, modes, and recent log lines for bug reports.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    Button("Reveal Log File") {
+                    Button(copiedDiagnostics ? "Copied!" : "Copy Diagnostics") {
+                        let report = DiagnosticsExporter.generateReport(manager: manager)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(report, forType: .string)
+                        copiedDiagnostics = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                            copiedDiagnostics = false
+                        }
+                    }
+                    Button("Reveal Log") {
                         NSWorkspace.shared.activateFileViewerSelecting([Log.logURL])
                     }
                 }

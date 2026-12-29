@@ -67,8 +67,10 @@ public final class SplitManager: ObservableObject {
     @Published public var selectedDisplayUUID: String?
     @Published public private(set) var state: SplitState = .inactive
     @Published public private(set) var stats: CompositorStats = .empty
-    @Published public private(set) var hasScreenRecording: Bool = Permissions.hasScreenRecording
-    @Published public private(set) var hasAccessibility: Bool = Permissions.hasAccessibility
+    @Published public private(set) var activeCompositorBackend: CompositorBackend = .direct
+    @Published public private(set) var paneTargetRefreshRates: [Double] = []
+    @Published public private(set) var hasScreenRecording: Bool = false
+    @Published public private(set) var hasAccessibility: Bool = false
     /// Names of user apps currently trapped behind CanvasWindow on the parked physical monitor when Accessibility isn't granted
     /// or automatic window migration is disabled.
     @Published public private(set) var strandedWindowApps: [String] = []
@@ -88,14 +90,15 @@ public final class SplitManager: ObservableObject {
     /// Unfocused pane refresh ceiling used when `config.adaptivePanePacing` is enabled (default 60 Hz; overridable in CLI benchmarks).
     public var unfocusedPaneCapHz: Double = 60.0
 
-    private let virtualDisplays = VirtualDisplaySet()
-    private let topology = DisplayTopology()
+    private let env: SplitRuntimeEnvironment
+    private let virtualDisplays: any VirtualDisplayManaging
+    private let topology: any DisplayTopologyManaging
     private let cursorGuard = CursorGuard()
     private let cursorOverlay = CursorOverlayTracker()
 
-    private var captures: [PaneCapture] = []
+    private var captures: [any PaneCaptureControlling] = []
     private var compositor: DisplayCompositor?
-    private var canvasWindow: CanvasWindow?
+    private var canvasWindow: (any CanvasWindowControlling)?
 
     /// Tracks the target physical monitor during both `.activating` and `.active` so switching monitors or
     /// aborting mid-activation always restores the previous display's origin cleanly.
@@ -169,18 +172,32 @@ public final class SplitManager: ObservableObject {
         hasScreenRecording: Bool = true,
         hasAccessibility: Bool = true
     ) {
+        self.env = .live
+        self.virtualDisplays = VirtualDisplaySet()
+        self.topology = DisplayTopology()
         self.config = config
         self.isShutDown = true
         self.physicalDisplays = previewDisplays
         self.selectedDisplayUUID = selectedUUID ?? previewDisplays.first?.uuid
         self.state = state
         self.stats = stats
+        self.activeCompositorBackend = config.useDirectSurfaceCompositor ? .direct : .metal
+        if case .active(let info) = state {
+            self.paneTargetRefreshRates = info.panes.map(\.refreshRate)
+        }
         self.hasScreenRecording = hasScreenRecording
         self.hasAccessibility = hasAccessibility
     }
 
-    public init(config: VSplitConfig = VSplitConfig.load()) {
+    public init(config: VSplitConfig = VSplitConfig.load(), environment: SplitRuntimeEnvironment? = nil) {
+        let environment = environment ?? .live
+        self.env = environment
+        self.virtualDisplays = environment.makeVirtualDisplaySet()
+        self.topology = environment.makeTopology()
         self.config = config
+        self.hasScreenRecording = environment.hasScreenRecording()
+        self.hasAccessibility = environment.hasAccessibility()
+        self.activeCompositorBackend = config.useDirectSurfaceCompositor ? .direct : .metal
         self.cursorGuard.enabled = config.cursorGuardEnabled
         self.cursorGuard.onWarp = { [weak self] warpedPoint in
             self?.cursorOverlay.refreshPosition(explicitCGPoint: warpedPoint)
@@ -192,15 +209,26 @@ public final class SplitManager: ObservableObject {
             self?.handleActivePaneChanged(newPane)
         }
         refreshDisplays()
-        registerSystemObservers()
-        updatePermissionWatcher()
-        if config.checkUpdatesOnLaunch {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                guard let self, !self.isShutDown else { return }
-                self.checkForUpdates()
+        if environment.registerSystemObservers {
+            registerSystemObservers()
+            updatePermissionWatcher()
+            if config.checkUpdatesOnLaunch {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                    guard let self, !self.isShutDown else { return }
+                    self.checkForUpdates()
+                }
             }
         }
     }
+
+    private func persistConfigIfNeeded() {
+        if env.persistConfig {
+            config.save()
+        }
+    }
+
+    /// True while waiting for display wake to finish promoting the physical display for the Lock Screen.
+    public var isPendingLockPromotion: Bool { pendingLockPromotion }
 
     deinit {
         if reconfigRegistered, let ctx = callbackContext {
@@ -268,10 +296,12 @@ public final class SplitManager: ObservableObject {
     /// Refreshes connected physical displays and permission state.
     public func refreshDisplays() {
         guard !isShutDown else { return }
-        hasScreenRecording = Permissions.hasScreenRecording
-        hasAccessibility = Permissions.hasAccessibility
-        updatePermissionWatcher()
-        let list = DisplayEnumerator.physicalDisplays(includingSimulated: simulatedPhysicalID)
+        hasScreenRecording = env.hasScreenRecording()
+        hasAccessibility = env.hasAccessibility()
+        if env.registerSystemObservers {
+            updatePermissionWatcher()
+        }
+        let list = env.enumeratePhysicalDisplays(simulatedPhysicalID)
         physicalDisplays = list
         if selectedDisplayUUID == nil || !list.contains(where: { $0.uuid == selectedDisplayUUID }) {
             selectedDisplayUUID = list.first?.uuid
@@ -326,7 +356,7 @@ public final class SplitManager: ObservableObject {
             profile.autoSplit = false
             profile.layout = .single
             config.profiles[target.uuid] = profile
-            config.save()
+            persistConfigIfNeeded()
             // Only tear down an active split if it belongs to this monitor.
             if trackedPhysicalUUID == target.uuid || state.activeInfo?.physical.uuid == target.uuid {
                 deactivate(restoreOrigin: true, clearStandby: true)
@@ -374,14 +404,16 @@ public final class SplitManager: ObservableObject {
             return
         }
 
-        hasScreenRecording = Permissions.hasScreenRecording
+        hasScreenRecording = env.hasScreenRecording()
         if !hasScreenRecording {
             Log.warn("activate: Screen Recording permission not granted")
             if state.isActive || state.isActivating || trackedPhysicalID != nil {
                 deactivate(restoreOrigin: true, clearStandby: true)
             }
-            Permissions.requestScreenRecording()
-            updatePermissionWatcher()
+            env.requestScreenRecording()
+            if env.registerSystemObservers {
+                updatePermissionWatcher()
+            }
             state = .needsScreenRecording
             return
         }
@@ -439,7 +471,7 @@ public final class SplitManager: ObservableObject {
             Log.info("activate: switching target monitor from \(prevID) to \(display.displayID); restoring previous monitor first")
             stopCaptureAndCanvas()
             virtualDisplays.destroyAll()
-            topology.restorePhysicalOrigin(displayID: prevID)
+            topology.restorePhysicalOrigin(displayID: prevID, forceClear: false)
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
             evacuatedPhysicalUUID = nil
@@ -467,18 +499,20 @@ public final class SplitManager: ObservableObject {
         topology.capturePhysicalModeIfNeeded(for: display, updateExisting: modeChanged)
 
         // Ensure WindowServer is awake while reconfiguring displays, and release the assertion promptly.
-        var wakeID: IOPMAssertionID = 0
-        if IOPMAssertionDeclareUserActivity("VSplit: configure displays" as CFString, kIOPMUserActiveLocal, &wakeID) == kIOReturnSuccess,
-           wakeID != 0 {
-            IOPMAssertionRelease(wakeID)
+        if env.enableActivityAssertion {
+            var wakeID: IOPMAssertionID = 0
+            if IOPMAssertionDeclareUserActivity("VSplit: configure displays" as CFString, kIOPMUserActiveLocal, &wakeID) == kIOReturnSuccess,
+               wakeID != 0 {
+                IOPMAssertionRelease(wakeID)
+            }
         }
 
         suppressReconfigUntil = Date().addingTimeInterval(2.5)
 
-        let physCS = CGDisplayCopyColorSpace(display.displayID)
+        let physCS = env.displayColorSpace(display.displayID)
         let useWideGamut = config.tenBitColor || physCS.isWideGamutRGB
 
-        guard virtualDisplays.create(
+        guard virtualDisplays.createHandles(
             specs: specs,
             wideGamut: useWideGamut,
             onTerminated: { [weak self] terminatedID in
@@ -489,7 +523,7 @@ public final class SplitManager: ObservableObject {
         ) != nil else {
             // Roll back cleanly so any previous parked monitor is restored instead of stranded.
             virtualDisplays.destroyAll()
-            topology.restorePhysicalOrigin(displayID: display.displayID)
+            topology.restorePhysicalOrigin(displayID: display.displayID, forceClear: false)
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
             evacuatedPhysicalUUID = nil
@@ -497,7 +531,7 @@ public final class SplitManager: ObservableObject {
             return
         }
 
-        virtualDisplays.waitUntilReady(minDelay: 0.25, timeout: 4.0) { [weak self] in
+        virtualDisplays.waitUntilReady(minDelay: env.timing.readyMinDelay, timeout: env.timing.readyTimeout) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.finishActivation(
                     display: display,
@@ -537,6 +571,7 @@ public final class SplitManager: ObservableObject {
         trackedPhysicalUUID = nil
         evacuatedPhysicalUUID = nil
         strandedWindowApps = []
+        paneTargetRefreshRates = []
         stats = .empty
 
         if clearStandby {
@@ -544,7 +579,7 @@ public final class SplitManager: ObservableObject {
         }
         Log.info("split deactivated (restoreOrigin=\(restoreOrigin))")
         if !isShutDown {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + env.timing.postDeactivateRefreshDelay) { [weak self] in
                 self?.refreshDisplays()
             }
         }
@@ -553,7 +588,7 @@ public final class SplitManager: ObservableObject {
     /// Moves any application windows off the parked physical monitor onto their matching virtual panes.
     public func gatherWindows() {
         guard case .active(let info) = state else { return }
-        WindowGather.migrateWindowsAsync(fromPhysical: info.physical.displayID, into: virtualDisplays.displays)
+        WindowGather.migrateWindowsAsync(fromPhysical: info.physical.displayID, into: virtualDisplays.handles)
     }
 
     /// One-click recovery (also bound to ⌃⌥⇧R): re-applies the active split arrangement, restores full physical
@@ -561,7 +596,7 @@ public final class SplitManager: ObservableObject {
     /// optionally restarts ScreenCaptureKit streams, and flashes the active seams briefly.
     public func realignDisplays(restartCapture: Bool = false) {
         guard !isSystemPaused, case .active(let info) = state else { return }
-        let vds = virtualDisplays.displays
+        let vds = virtualDisplays.handles
         guard !vds.isEmpty else { return }
         Log.info("realign: re-enforcing topology and canvas for '\(info.physical.name)' (restartCapture=\(restartCapture))")
         suppressReconfigUntil = Date().addingTimeInterval(1.5)
@@ -579,8 +614,10 @@ public final class SplitManager: ObservableObject {
             compositor?.forceRedraw()
             compositor?.triggerSeamFlash()
         }
-        cursorGuard.rescueIfOnPhysical(initialActivation: false)
-        if Permissions.hasAccessibility {
+        if env.enableCursorTrackers {
+            cursorGuard.rescueIfOnPhysical(initialActivation: false)
+        }
+        if env.hasAccessibility() && env.registerSystemObservers {
             WindowGather.migrateWindowsAsync(fromPhysical: info.physical.displayID, into: vds)
         }
     }
@@ -594,7 +631,7 @@ public final class SplitManager: ObservableObject {
         profile.displayName = display.name
         profile.autoSplit = enabled
         config.profiles[display.uuid] = profile
-        config.save()
+        persistConfigIfNeeded()
     }
 
     public func savedLayout(for display: PhysicalDisplay) -> SplitLayout {
@@ -618,7 +655,7 @@ public final class SplitManager: ObservableObject {
     public func updateConfig(_ mutate: (inout VSplitConfig) -> Void) {
         let old = config
         mutate(&config)
-        config.save()
+        persistConfigIfNeeded()
 
         cursorGuard.enabled = config.cursorGuardEnabled
         if old.showSeamDivider != config.showSeamDivider {
@@ -706,12 +743,12 @@ public final class SplitManager: ObservableObject {
         gen: UInt64
     ) {
         guard gen == generation else { return }
-        let virtuals = virtualDisplays.displays
+        let virtuals = virtualDisplays.handles
         guard virtuals.count == specs.count else { return }
         guard !isSystemPaused else {
             Log.info("finishActivation: system paused mid-activation; deferring cleanly to standby")
             virtualDisplays.destroyAll()
-            topology.restorePhysicalOrigin(displayID: display.displayID)
+            topology.restorePhysicalOrigin(displayID: display.displayID, forceClear: false)
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
             evacuatedPhysicalUUID = nil
@@ -719,7 +756,7 @@ public final class SplitManager: ObservableObject {
             return
         }
 
-        guard CGDisplayIsOnline(display.displayID) != 0 else {
+        guard env.isDisplayOnline(display.displayID) else {
             Log.warn("finishActivation: physical display \(display.displayID) vanished during startup")
             virtualDisplays.destroyAll()
             trackedPhysicalID = nil
@@ -738,7 +775,7 @@ public final class SplitManager: ObservableObject {
         if shouldEvacuateSpaces, let primaryVirtual = virtuals.first {
             suppressReconfigUntil = Date().addingTimeInterval(2.5)
             if topology.beginSpaceEvacuation(physical: display, onto: primaryVirtual) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + env.timing.spaceEvacuationDelay) { [weak self] in
                     Task { @MainActor [weak self] in
                         self?.completeActivationAfterEvacuation(
                             display: display,
@@ -770,12 +807,12 @@ public final class SplitManager: ObservableObject {
         gen: UInt64
     ) {
         guard gen == generation else { return }
-        let virtuals = virtualDisplays.displays
+        let virtuals = virtualDisplays.handles
         guard virtuals.count == specs.count else { return }
         guard !isSystemPaused else {
             Log.info("completeActivation: system paused mid-evacuation; restoring physical display cleanly")
             virtualDisplays.destroyAll()
-            topology.restorePhysicalOrigin(displayID: display.displayID)
+            topology.restorePhysicalOrigin(displayID: display.displayID, forceClear: false)
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
             evacuatedPhysicalUUID = nil
@@ -783,7 +820,7 @@ public final class SplitManager: ObservableObject {
             return
         }
 
-        guard CGDisplayIsOnline(display.displayID) != 0 else {
+        guard env.isDisplayOnline(display.displayID) else {
             Log.warn("completeActivation: physical display \(display.displayID) vanished during startup")
             virtualDisplays.destroyAll()
             trackedPhysicalID = nil
@@ -797,7 +834,7 @@ public final class SplitManager: ObservableObject {
         guard topology.applySplitArrangement(physical: display, virtuals: virtuals) else {
             Log.error("finishActivation: topology arrangement failed; rolling back cleanly")
             virtualDisplays.destroyAll()
-            topology.restorePhysicalOrigin(displayID: display.displayID)
+            topology.restorePhysicalOrigin(displayID: display.displayID, forceClear: false)
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
             evacuatedPhysicalUUID = nil
@@ -820,7 +857,7 @@ public final class SplitManager: ObservableObject {
 
         guard startCaptureAndCanvas(info: info, virtuals: virtuals, gen: gen) else {
             virtualDisplays.destroyAll()
-            topology.restorePhysicalOrigin(displayID: display.displayID)
+            topology.restorePhysicalOrigin(displayID: display.displayID, forceClear: false)
             trackedPhysicalID = nil
             trackedPhysicalUUID = nil
             evacuatedPhysicalUUID = nil
@@ -840,18 +877,20 @@ public final class SplitManager: ObservableObject {
                 autoSplit: existingAutoSplit,
                 layout: layout
             )
-            config.save()
+            persistConfigIfNeeded()
         }
 
-        cursorGuard.start(
-            physicalID: display.displayID,
-            virtualIDs: info.virtualDisplayIDs,
-            externalDriver: config.lowLatencyCursor
-        )
+        if env.enableCursorTrackers {
+            cursorGuard.start(
+                physicalID: display.displayID,
+                virtualIDs: info.virtualDisplayIDs,
+                externalDriver: config.lowLatencyCursor
+            )
+        }
         startActiveMonitorTimer(gen: gen)
 
-        if config.gatherWindowsOnActivate && Permissions.hasAccessibility {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        if config.gatherWindowsOnActivate && env.hasAccessibility() && env.registerSystemObservers {
+            DispatchQueue.main.asyncAfter(deadline: .now() + env.timing.postActivationVerifyDelay) { [weak self] in
                 guard let self, self.generation == gen else { return }
                 self.gatherWindows()
             }
@@ -862,15 +901,17 @@ public final class SplitManager: ObservableObject {
             }
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + env.timing.postActivationVerifyDelay) { [weak self] in
             guard let self, self.generation == gen, !self.isSystemPaused else { return }
             self.verifyAndRepairVirtualOrder(expectedGen: gen, reason: "post-activation 0.35s")
             self.canvasWindow?.syncToPhysicalScreen()
-            self.cursorGuard.rescueIfOnPhysical(initialActivation: true)
+            if self.env.enableCursorTrackers {
+                self.cursorGuard.rescueIfOnPhysical(initialActivation: true)
+            }
         }
 
         // Second check at +1.1s catches WindowServer asynchronously restoring a stale cached clamshell order.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + env.timing.postActivationSecondVerifyDelay) { [weak self] in
             guard let self, self.generation == gen, !self.isSystemPaused else { return }
             self.verifyAndRepairVirtualOrder(expectedGen: gen, reason: "post-activation 1.1s")
         }
@@ -883,7 +924,7 @@ public final class SplitManager: ObservableObject {
     private func verifyAndRepairVirtualOrder(expectedGen: UInt64? = nil, reason: String) {
         if let expectedGen, expectedGen != generation { return }
         guard !isSystemPaused, case .active(let info) = state else { return }
-        let vds = virtualDisplays.displays
+        let vds = virtualDisplays.handles
         guard vds.count >= 2 else { return }
         let expectedSize = CGSize(width: info.physical.pointWidth, height: info.physical.pointHeight)
         guard !topology.areVirtualsOrderedCorrectly(
@@ -897,12 +938,15 @@ public final class SplitManager: ObservableObject {
         suppressReconfigUntil = Date().addingTimeInterval(1.5)
         topology.applySplitArrangement(physical: info.physical, virtuals: vds)
         canvasWindow?.syncToPhysicalScreen()
-        cursorGuard.refreshBounds()
-        cursorOverlay.refreshBounds()
-        cursorGuard.rescueIfOnPhysical(initialActivation: false)
+        if env.enableCursorTrackers {
+            cursorGuard.refreshBounds()
+            cursorOverlay.refreshBounds()
+            cursorGuard.rescueIfOnPhysical(initialActivation: false)
+        }
     }
 
     private func updateCompositorActivityToken(active: Bool) {
+        guard env.enableActivityAssertion else { return }
         if active {
             if activeActivityToken == nil {
                 activeActivityToken = ProcessInfo.processInfo.beginActivity(
@@ -918,11 +962,11 @@ public final class SplitManager: ObservableObject {
 
     private func startCaptureAndCanvas(
         info: ActiveSplitInfo,
-        virtuals: [VirtualDisplay],
+        virtuals: [any VirtualDisplayHandle],
         gen: UInt64
     ) -> Bool {
         let display = info.physical
-        let physColorSpace = CGDisplayCopyColorSpace(display.displayID)
+        let physColorSpace = env.displayColorSpace(display.displayID)
         let canonicalName: CFString = (config.tenBitColor || physColorSpace.isWideGamutRGB)
             ? CGColorSpace.displayP3
             : CGColorSpace.sRGB
@@ -948,30 +992,16 @@ public final class SplitManager: ObservableObject {
         let canvasW = info.panes.map { $0.canvasRectPx.maxX }.max() ?? CGFloat(display.pixelWidth)
         let canvasH = info.panes.map { $0.canvasRectPx.maxY }.max() ?? CGFloat(display.pixelHeight)
 
-        let comp: DisplayCompositor
-        if config.useDirectSurfaceCompositor {
-            comp = DirectSurfaceCompositor(
-                canvasSizePx: CGSize(width: canvasW, height: canvasH),
-                paneRectsPx: info.panes.map(\.canvasRectPx),
-                refreshRate: display.refreshRate,
-                displaySyncEnabled: config.displaySyncEnabled,
-                showSeamDivider: config.showSeamDivider
-            )
-        } else {
-            guard let metalComp = MetalCompositor(
-                physicalDisplayID: display.displayID,
-                canvasSizePx: CGSize(width: canvasW, height: canvasH),
-                paneRectsPx: info.panes.map(\.canvasRectPx),
-                refreshRate: display.refreshRate,
-                colorSpace: layerColorSpace,
-                displaySyncEnabled: config.displaySyncEnabled,
-                tenBit: config.tenBitColor,
-                showSeamDivider: config.showSeamDivider
-            ) else {
-                return false
-            }
-            comp = metalComp
+        guard let comp = env.makeCompositor(
+            display,
+            CGSize(width: canvasW, height: canvasH),
+            info.panes.map(\.canvasRectPx),
+            layerColorSpace,
+            config
+        ) else {
+            return false
         }
+        activeCompositorBackend = config.useDirectSurfaceCompositor ? .direct : .metal
 
         comp.onStats = { [weak self] newStats in
             Task { @MainActor [weak self] in
@@ -1006,13 +1036,11 @@ public final class SplitManager: ObservableObject {
         }
         self.compositor = comp
 
-        let window = CanvasWindow(physicalDisplayID: display.displayID, compositor: comp)
+        let window = env.makeCanvasWindow(display.displayID, comp)
         self.canvasWindow = window
         updateCanvasOverlayAttachment()
         window.syncToPhysicalScreen()
-        if let directComp = comp as? DirectSurfaceCompositor {
-            directComp.attachDisplayLink(to: window)
-        }
+        window.attachDisplayLinkIfSupported(to: comp)
         comp.clearToBlack()
 
         // Presentation-aware blackout watchdog: prevents trapping a clamshell user behind a blank CanvasWindow
@@ -1028,10 +1056,10 @@ public final class SplitManager: ObservableObject {
             }
         }
         firstFrameWatchdog = watchdog
-        DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: watchdog)
+        DispatchQueue.main.asyncAfter(deadline: .now() + env.timing.firstFrameWatchdogTimeout, execute: watchdog)
 
         // Start unified low-latency cursor tracker when enabled (captures run with showsCursor = false).
-        if config.lowLatencyCursor {
+        if env.enableCursorTrackers && config.lowLatencyCursor {
             let canvasSize = CGSize(width: canvasW, height: canvasH)
             if config.useDirectSurfaceCompositor {
                 window.clearCursorLayer()
@@ -1064,10 +1092,10 @@ public final class SplitManager: ObservableObject {
             cursorOverlay.stop()
         }
 
-        var streams: [PaneCapture] = []
+        var streams: [any PaneCaptureControlling] = []
         let captureColorSpace: CFString? = canonicalName
         let captureQueueDepth = 4
-        activePaneIndex = preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs)
+        activePaneIndex = env.enableCursorTrackers ? preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs) : 0
         for vd in virtuals {
             let cap = makePaneCapture(
                 vd: vd,
@@ -1082,32 +1110,26 @@ public final class SplitManager: ObservableObject {
             streams.append(cap)
         }
         self.captures = streams
+        refreshPaneTargetRefreshRates()
         updateCompositorActivityToken(active: true)
         return true
     }
 
     private func makePaneCapture(
-        vd: VirtualDisplay,
+        vd: any VirtualDisplayHandle,
         comp: DisplayCompositor,
         canonicalName: CFString?,
         queueDepth: Int,
         gen: UInt64,
         pipeTok: UInt64,
         initialThrottledFPS: Double?
-    ) -> PaneCapture {
-        let needsScaling = (vd.spec.captureWidth != vd.spec.pixelWidth || vd.spec.captureHeight != vd.spec.pixelHeight)
-        let cap = PaneCapture(
-            paneIndex: vd.spec.index,
-            displayID: vd.displayID,
-            pixelWidth: vd.spec.captureWidth,
-            pixelHeight: vd.spec.captureHeight,
-            needsScaling: needsScaling,
-            refreshRate: vd.spec.refreshRate,
-            tenBit: config.tenBitColor,
-            showsCursor: !config.lowLatencyCursor,
-            colorSpaceName: canonicalName,
-            queueDepth: queueDepth,
-            initialThrottledFPS: initialThrottledFPS
+    ) -> any PaneCaptureControlling {
+        let cap = env.makePaneCapture(
+            vd,
+            config,
+            canonicalName,
+            queueDepth,
+            initialThrottledFPS
         )
         cap.onFrame = { [weak comp] index, pb, capturedSec in
             comp?.submitFrame(paneIndex: index, pixelBuffer: pb, capturedSec: capturedSec)
@@ -1127,7 +1149,9 @@ public final class SplitManager: ObservableObject {
                 Log.warn("Screen Recording denied during capture; deactivating")
                 self.deactivate(restoreOrigin: true, clearStandby: true)
                 self.hasScreenRecording = false
-                self.updatePermissionWatcher()
+                if self.env.registerSystemObservers {
+                    self.updatePermissionWatcher()
+                }
                 self.state = .needsScreenRecording
             }
         }
@@ -1154,8 +1178,8 @@ public final class SplitManager: ObservableObject {
     /// Persistent, escalating stall recovery:
     /// - Deferred while Mission Control is active or during cooldown (never silently dropped).
     /// - Attempt 1: canvas sync + redraw + capture-stream refresh (zero flash).
-    /// - Attempt 2: full Metal compositor + CanvasWindow rebuild (keeping virtual displays alive).
-    /// - Attempt 3+: clean deactivation so a permanently broken CAMetalLayer never traps the user.
+    /// - Attempt 2: full compositor + CanvasWindow rebuild (keeping virtual displays alive).
+    /// - Attempt 3+: clean deactivation so a permanently broken pipeline never traps the user.
     private func handlePipelineStall(expectedGen: UInt64, expectedPipeTok: UInt64) {
         guard generation == expectedGen, pipelineToken == expectedPipeTok, !isSystemPaused else { return }
         if lastMissionControlActive {
@@ -1163,11 +1187,12 @@ public final class SplitManager: ObservableObject {
             Log.warn("compositor: drawable timeout during Mission Control; deferring recovery until Mission Control ends")
             return
         }
+        let cooldown = env.timing.stallRecoveryCooldown
         let elapsed = Date().timeIntervalSince(lastStallRecoveryAt)
-        if elapsed < 6.0 {
+        if elapsed < cooldown {
             pendingStallRecovery = true
             stallCooldownWork?.cancel()
-            let wait = max(0.25, 6.05 - elapsed)
+            let wait = max(0.01, (cooldown + 0.01) - elapsed)
             let work = DispatchWorkItem { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.pendingStallRecovery else { return }
@@ -1202,7 +1227,7 @@ public final class SplitManager: ObservableObject {
 
     private func restartCaptureStreamsOnly(info: ActiveSplitInfo, gen: UInt64, pipeTok: UInt64) {
         guard generation == gen, pipelineToken == pipeTok, let comp = compositor else { return }
-        let vds = virtualDisplays.displays
+        let vds = virtualDisplays.handles
         guard !vds.isEmpty else { return }
         // Cancel any pending surgical recovery so an obsolete work item cannot stop freshly replaced streams.
         captureRecoveryWork?.cancel()
@@ -1210,15 +1235,14 @@ public final class SplitManager: ObservableObject {
         pendingStoppedPanes.removeAll()
         comp.invalidateSurfaceCache()
 
-        let physCS = CGDisplayCopyColorSpace(info.physical.displayID)
+        let physCS = env.displayColorSpace(info.physical.displayID)
         let canonicalName: CFString = (config.tenBitColor || physCS.isWideGamutRGB)
             ? CGColorSpace.displayP3
             : CGColorSpace.sRGB
         let captureColorSpace: CFString? = canonicalName
         let captureQueueDepth = 4
-        let throttle: Double? = lastMissionControlActive ? 60.0 : nil
         for cap in captures { cap.stop() }
-        var fresh: [PaneCapture] = []
+        var fresh: [any PaneCaptureControlling] = []
         for vd in vds {
             let cap = makePaneCapture(
                 vd: vd,
@@ -1227,12 +1251,13 @@ public final class SplitManager: ObservableObject {
                 queueDepth: captureQueueDepth,
                 gen: gen,
                 pipeTok: pipeTok,
-                initialThrottledFPS: (vd.spec.refreshRate > 61.0) ? throttle : nil
+                initialThrottledFPS: desiredCaptureThrottle(for: vd.spec.index, paneRefreshRate: vd.spec.refreshRate)
             )
             cap.start()
             fresh.append(cap)
         }
         captures = fresh
+        refreshPaneTargetRefreshRates()
     }
 
     private func updateCanvasOverlayAttachment() {
@@ -1274,8 +1299,7 @@ public final class SplitManager: ObservableObject {
         captures.removeAll()
         compositor?.stop()
         compositor = nil
-        canvasWindow?.orderOut(nil)
-        canvasWindow?.close()
+        canvasWindow?.hideAndClose()
         canvasWindow = nil
     }
 
@@ -1283,8 +1307,8 @@ public final class SplitManager: ObservableObject {
     private func restartPipelineForActiveSession(_ info: ActiveSplitInfo) -> Bool {
         let gen = generation
         stopCaptureAndCanvas()
-        guard !virtualDisplays.displays.isEmpty,
-              startCaptureAndCanvas(info: info, virtuals: virtualDisplays.displays, gen: gen) else {
+        guard !virtualDisplays.handles.isEmpty,
+              startCaptureAndCanvas(info: info, virtuals: virtualDisplays.handles, gen: gen) else {
             Log.error("restartPipeline: failed to recreate Metal compositor/canvas for '\(info.physical.name)'; rolling back cleanly")
             virtualDisplays.destroyAll()
             topology.restorePhysicalOrigin(displayID: info.physical.displayID, forceClear: true)
@@ -1292,15 +1316,18 @@ public final class SplitManager: ObservableObject {
             trackedPhysicalUUID = nil
             evacuatedPhysicalUUID = nil
             strandedWindowApps = []
+            paneTargetRefreshRates = []
             stats = .empty
             state = .error("Failed to restart split rendering on \(info.physical.name). Physical display restored.")
             return false
         }
-        cursorGuard.start(
-            physicalID: info.physical.displayID,
-            virtualIDs: info.virtualDisplayIDs,
-            externalDriver: config.lowLatencyCursor
-        )
+        if env.enableCursorTrackers {
+            cursorGuard.start(
+                physicalID: info.physical.displayID,
+                virtualIDs: info.virtualDisplayIDs,
+                externalDriver: config.lowLatencyCursor
+            )
+        }
         startActiveMonitorTimer(gen: gen)
         return true
     }
@@ -1316,6 +1343,15 @@ public final class SplitManager: ObservableObject {
         return nil
     }
 
+    private func refreshPaneTargetRefreshRates() {
+        let updated = captures.enumerated().map { idx, cap in
+            desiredCaptureThrottle(for: idx, paneRefreshRate: cap.refreshRate) ?? cap.refreshRate
+        }
+        if paneTargetRefreshRates != updated {
+            paneTargetRefreshRates = updated
+        }
+    }
+
     private func handleActivePaneChanged(_ newPane: Int) {
         guard config.adaptivePanePacing, !isSystemPaused, !lastMissionControlActive, case .active = state else {
             activePaneIndex = newPane
@@ -1327,6 +1363,9 @@ public final class SplitManager: ObservableObject {
         // before capping the previous pane so quick mouse sweeps never thrash SCStream.updateConfiguration.
         if newPane >= 0 && newPane < captures.count && captures[newPane].refreshRate > 61.0 {
             captures[newPane].setThrottledFPS(nil)
+            if newPane < paneTargetRefreshRates.count {
+                paneTargetRefreshRates[newPane] = captures[newPane].refreshRate
+            }
         }
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
@@ -1336,7 +1375,7 @@ public final class SplitManager: ObservableObject {
             }
         }
         paneFocusWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + env.timing.paneFocusHysteresisDelay, execute: work)
     }
 
     private func applyAdaptivePanePacing() {
@@ -1344,6 +1383,7 @@ public final class SplitManager: ObservableObject {
         for (idx, cap) in captures.enumerated() {
             cap.setThrottledFPS(desiredCaptureThrottle(for: idx, paneRefreshRate: cap.refreshRate))
         }
+        refreshPaneTargetRefreshRates()
     }
 
     // MARK: - Event-Driven Stranded-Window & Mission Control Guard (0 Hz Idle)
@@ -1357,6 +1397,7 @@ public final class SplitManager: ObservableObject {
         }
         missionControlHoldUntil = .distantPast
         lastMissionControlActive = false
+        guard env.registerSystemObservers else { return }
 
         // Early Mission Control, Space-switch, and trackpad gesture hints: wakes fast 0.35s auditing
         // on demand so steady-state idle desktops incur 0 Hz timer wakeups and 0 WindowServer lock traffic.
@@ -1489,12 +1530,12 @@ public final class SplitManager: ObservableObject {
             return
         }
 
-        if config.gatherWindowsOnActivate && Permissions.hasAccessibility {
+        if config.gatherWindowsOnActivate && env.hasAccessibility() {
             let pids = Set(audit.strandedApps.map(\.pid))
             let paneIdx = preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs)
             WindowGather.migrateWindowsAsync(
                 fromPhysical: info.physical.displayID,
-                into: virtualDisplays.displays,
+                into: virtualDisplays.handles,
                 onlyPIDs: pids,
                 preferredPaneIndex: paneIdx
             )
@@ -1527,7 +1568,7 @@ public final class SplitManager: ObservableObject {
         let expectedGen = generation
         let expectedPipeTok = pipelineToken
         let physicalID = info.physical.displayID
-        if config.gatherWindowsOnActivate && Permissions.hasAccessibility {
+        if config.gatherWindowsOnActivate && env.hasAccessibility() {
             // Fast (<0.2 ms) zero-AX off-main pre-check: avoid firing Accessibility IPC on normal app switches
             // when the activated app has zero windows overlapping the parked physical display.
             auditQueue.async { [weak self] in
@@ -1539,7 +1580,7 @@ public final class SplitManager: ObservableObject {
                     let paneIdx = self.preferredPaneIndexUnderCursor(virtualIDs: curInfo.virtualDisplayIDs)
                     WindowGather.migrateWindowsAsync(
                         fromPhysical: curInfo.physical.displayID,
-                        into: self.virtualDisplays.displays,
+                        into: self.virtualDisplays.handles,
                         onlyPIDs: [pid],
                         preferredPaneIndex: paneIdx
                     )
@@ -1572,7 +1613,7 @@ public final class SplitManager: ObservableObject {
         guard captureRecoveryWork == nil else { return }
 
         let now = Date()
-        if now.timeIntervalSince(lastCaptureErrorWindowStart) > 15.0 {
+        if now.timeIntervalSince(lastCaptureErrorWindowStart) > env.timing.captureRetryWindow {
             captureRetryCount = 0
             lastCaptureErrorWindowStart = now
         }
@@ -1585,7 +1626,9 @@ public final class SplitManager: ObservableObject {
             return
         }
 
-        let delay: Double = captureRetryCount == 1 ? 0.08 : Double(captureRetryCount - 1) * 0.5
+        let delay: Double = captureRetryCount == 1
+            ? env.timing.captureRetryFirstDelay
+            : Double(captureRetryCount - 1) * env.timing.captureRetryStepDelay
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1595,7 +1638,7 @@ public final class SplitManager: ObservableObject {
                 self.captureRecoveryWork = nil
                 let stoppedIndices = self.pendingStoppedPanes
                 self.pendingStoppedPanes.removeAll()
-                guard CGDisplayIsOnline(info.physical.displayID) != 0 else {
+                guard self.env.isDisplayOnline(info.physical.displayID) else {
                     self.handleTargetPhysicalUnplugged(info: info)
                     return
                 }
@@ -1603,14 +1646,13 @@ public final class SplitManager: ObservableObject {
                     self.restartPipelineForActiveSession(info)
                     return
                 }
-                let physCS = CGDisplayCopyColorSpace(info.physical.displayID)
+                let physCS = self.env.displayColorSpace(info.physical.displayID)
                 let canonicalName: CFString = (self.config.tenBitColor || physCS.isWideGamutRGB)
                     ? CGColorSpace.displayP3
                     : CGColorSpace.sRGB
                 let captureColorSpace: CFString? = canonicalName
                 let captureQueueDepth = 4
-                let vds = self.virtualDisplays.displays
-                let activeThrottle: Double? = self.lastMissionControlActive ? 60.0 : nil
+                let vds = self.virtualDisplays.handles
                 var restarted = 0
                 comp.invalidateSurfaceCache()
                 for idx in stoppedIndices.sorted() {
@@ -1623,12 +1665,13 @@ public final class SplitManager: ObservableObject {
                         queueDepth: captureQueueDepth,
                         gen: expectedGen,
                         pipeTok: expectedPipeTok,
-                        initialThrottledFPS: (vds[idx].spec.refreshRate > 61.0) ? activeThrottle : nil
+                        initialThrottledFPS: self.desiredCaptureThrottle(for: idx, paneRefreshRate: vds[idx].spec.refreshRate)
                     )
                     self.captures[idx] = replacement
                     replacement.start()
                     restarted += 1
                 }
+                self.refreshPaneTargetRefreshRates()
                 Log.info("surgically recovered \(restarted) capture stream(s) \(stoppedIndices.sorted()) for '\(info.physical.name)' (wave \(self.captureRetryCount)/\(Self.maxCaptureRetries))")
             }
         }
@@ -1638,7 +1681,7 @@ public final class SplitManager: ObservableObject {
 
     private func handleVirtualDisplayTerminated(_ terminatedID: CGDirectDisplayID, expectedGen: UInt64) {
         guard generation == expectedGen, !isSystemPaused, case .active(let info) = state else { return }
-        if CGDisplayIsOnline(info.physical.displayID) == 0 {
+        if !env.isDisplayOnline(info.physical.displayID) {
             handleTargetPhysicalUnplugged(info: info)
         } else {
             Log.warn("virtual display \(terminatedID) terminated unexpectedly while physical monitor online; reactivating")
@@ -1889,23 +1932,7 @@ public final class SplitManager: ObservableObject {
 
     // MARK: - Pause / Resume (Sleep, Display Sleep, Lock Screen, Screen Saver, Fast User Switching)
 
-    private enum PauseReason: String {
-        case systemSleep = "system sleep"
-        case displaySleep = "display sleep"
-        case screenLock = "screen lock"
-        case screenSaverStart = "screen saver"
-        case sessionResign = "Fast User Switching"
-    }
-
-    private enum ResumeReason: String {
-        case systemWake = "system wake"
-        case displayWake = "display wake"
-        case screenUnlock = "screen unlock"
-        case screenSaverStop = "screen saver end"
-        case sessionActive = "session active"
-    }
-
-    private func handlePauseEvent(_ reason: PauseReason) {
+    public func handlePauseEvent(_ reason: SystemPauseReason) {
         switch reason {
         case .systemSleep: sleeping = true
         case .displaySleep: displayAsleep = true
@@ -1931,7 +1958,7 @@ public final class SplitManager: ObservableObject {
                 suppressReconfigUntil = Date().addingTimeInterval(2.0)
                 let promoted = topology.promotePhysicalForLockIfNeeded(
                     physicalID: info.physical.displayID,
-                    virtuals: virtualDisplays.displays
+                    virtuals: virtualDisplays.handles
                 )
                 pendingLockPromotion = !promoted
             } else {
@@ -1951,7 +1978,7 @@ public final class SplitManager: ObservableObject {
         suppressReconfigUntil = Date().addingTimeInterval(2.0)
         if topology.promotePhysicalForLockIfNeeded(
             physicalID: info.physical.displayID,
-            virtuals: virtualDisplays.displays
+            virtuals: virtualDisplays.handles
         ) {
             pendingLockPromotion = false
             return
@@ -1964,10 +1991,10 @@ public final class SplitManager: ObservableObject {
             }
         }
         lockPromotionWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + env.timing.lockPromotionRetryDelay, execute: work)
     }
 
-    private func handleResumeEvent(_ reason: ResumeReason) {
+    public func handleResumeEvent(_ reason: SystemResumeReason) {
         switch reason {
         case .systemWake:
             sleeping = false
@@ -2001,7 +2028,9 @@ public final class SplitManager: ObservableObject {
         }
 
         wakeWork?.cancel()
-        let delay: Double = (reason == .systemWake || reason == .displayWake) ? 1.2 : 0.5
+        let delay: Double = (reason == .systemWake || reason == .displayWake)
+            ? env.timing.wakeResumeDelay
+            : env.timing.unlockResumeDelay
         scheduleResumeCheck(reason: reason.rawValue, delay: delay, retryIfMissing: (reason == .systemWake || reason == .displayWake))
     }
 
@@ -2025,7 +2054,7 @@ public final class SplitManager: ObservableObject {
                 // Thunderbolt/DisplayPort monitors can take 2-3 seconds to re-train after wake.
                 if retryIfMissing {
                     Log.info("physical monitor '\(info.physical.name)' not yet online after \(reason); retrying in 2.0s")
-                    scheduleResumeCheck(reason: "\(reason) (retry)", delay: 2.0, retryIfMissing: false)
+                    scheduleResumeCheck(reason: "\(reason) (retry)", delay: env.timing.wakeMissingRetryDelay, retryIfMissing: false)
                     return
                 }
                 Log.info("physical monitor '\(info.physical.name)' was unplugged while paused")
@@ -2033,7 +2062,7 @@ public final class SplitManager: ObservableObject {
                 return
             }
 
-            let allVirtualsAlive = info.virtualDisplayIDs.allSatisfy { CGDisplayIsActive($0) != 0 }
+            let allVirtualsAlive = info.virtualDisplayIDs.allSatisfy { env.isDisplayActive($0) }
             let geometryChanged = updated.displayID != info.physical.displayID
                 || updated.pixelWidth != info.physical.pixelWidth
                 || updated.pixelHeight != info.physical.pixelHeight
@@ -2048,21 +2077,23 @@ public final class SplitManager: ObservableObject {
                 Log.info("display state changed across \(reason); reactivating \(info.layout.shortTitle)")
                 activate(display: updated, layout: info.layout, saveProfile: false, force: true, modeChanged: geometryChanged)
             } else {
-                for vd in virtualDisplays.displays { vd.selectBestMode() }
+                for vd in virtualDisplays.handles { vd.selectBestMode() }
                 if topology.wasPromotedForLock {
                     suppressReconfigUntil = Date().addingTimeInterval(1.5)
-                    topology.applySplitArrangement(physical: updated, virtuals: virtualDisplays.displays)
+                    topology.applySplitArrangement(physical: updated, virtuals: virtualDisplays.handles)
                 }
                 captureRetryCount = 0
                 guard restartPipelineForActiveSession(info) else { return }
                 let expectedGen = generation
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + env.timing.postResumeVerifyDelay) { [weak self] in
                     guard let self, self.generation == expectedGen, !self.isSystemPaused, case .active = self.state else { return }
                     self.verifyAndRepairVirtualOrder(expectedGen: expectedGen, reason: "post-resume")
                     self.canvasWindow?.syncToPhysicalScreen()
-                    self.cursorGuard.refreshBounds()
-                    self.cursorOverlay.refreshBounds()
-                    self.cursorGuard.rescueIfOnPhysical(initialActivation: true)
+                    if self.env.enableCursorTrackers {
+                        self.cursorGuard.refreshBounds()
+                        self.cursorOverlay.refreshBounds()
+                        self.cursorGuard.rescueIfOnPhysical(initialActivation: true)
+                    }
                 }
             }
             return

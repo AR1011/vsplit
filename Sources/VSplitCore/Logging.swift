@@ -34,6 +34,39 @@ public enum Log {
         lock.withLock { recent }
     }
 
+    /// Reads up to the last `limit` log lines from disk (falling back to the in-memory ring buffer if needed).
+    /// Refuses symlinks and caps disk reads to 128 KB from the end of the file so diagnostics stay fast.
+    public static func readTailLines(limit: Int = 120) -> [String] {
+        guard limit > 0 else { return [] }
+        let path = logURL.path
+        var st = stat()
+        if lstat(path, &st) == 0,
+           (st.st_mode & S_IFMT) == S_IFREG,
+           let fh = try? FileHandle(forReadingFrom: logURL) {
+            defer { try? fh.close() }
+            let size = UInt64(max(0, st.st_size))
+            let maxReadBytes: UInt64 = 128 * 1024
+            if size > maxReadBytes {
+                try? fh.seek(toOffset: size - maxReadBytes)
+            }
+            if let data = try? fh.readToEnd(),
+               let text = String(data: data, encoding: .utf8) {
+                var lines = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
+                if size > maxReadBytes && lines.count > 1 {
+                    // Drop potentially truncated leading partial line after seeking into the middle of the file.
+                    lines.removeFirst()
+                }
+                if lines.count > limit {
+                    return Array(lines.suffix(limit))
+                }
+                if !lines.isEmpty {
+                    return lines
+                }
+            }
+        }
+        return Array(recentLines().suffix(limit))
+    }
+
     private static func write(level: String, _ message: String) {
         lock.withLock {
             let ts = formatter.string(from: Date())

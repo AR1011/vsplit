@@ -5,7 +5,7 @@ import QuartzCore
 
 /// Non-activating borderless canvas panel that covers the physical monitor edge-to-edge, displaying the
 /// MetalCompositor layer above the Dock and Menu Bar without stealing focus or appearing in Mission Control.
-public final class CanvasWindow: NSPanel {
+public final class CanvasWindow: NSPanel, CanvasWindowControlling {
     public let physicalDisplayID: CGDirectDisplayID
     private let compositor: DisplayCompositor
     private let canvasView: CanvasHostView
@@ -80,6 +80,18 @@ public final class CanvasWindow: NSPanel {
     /// Hides and detaches the independent CALayer cursor (e.g., when switching to Metal cursor or pausing).
     public func clearCursorLayer() {
         canvasView.clearCursorLayer()
+    }
+
+    /// Hides and detached-closes the canvas window.
+    public func hideAndClose() {
+        orderOut(nil)
+        close()
+    }
+
+    public func attachDisplayLinkIfSupported(to compositor: any DisplayCompositor) {
+        if let directComp = compositor as? DirectSurfaceCompositor {
+            directComp.attachDisplayLink(to: self)
+        }
     }
 
     /// Re-anchors the canvas window using live CoreGraphics display bounds (never stale NSScreen.screens).
