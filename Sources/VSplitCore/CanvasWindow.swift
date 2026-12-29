@@ -7,15 +7,15 @@ import QuartzCore
 /// MetalCompositor layer above the Dock and Menu Bar without stealing focus or appearing in Mission Control.
 public final class CanvasWindow: NSPanel {
     public let physicalDisplayID: CGDirectDisplayID
-    private let compositor: MetalCompositor
+    private let compositor: DisplayCompositor
     private let canvasView: CanvasHostView
     private var overlayView: NSView?
 
-    public init(physicalDisplayID: CGDirectDisplayID, compositor: MetalCompositor) {
+    public init(physicalDisplayID: CGDirectDisplayID, compositor: DisplayCompositor) {
         self.physicalDisplayID = physicalDisplayID
         self.compositor = compositor
         let initialFrame = Self.liveCocoaFrame(for: physicalDisplayID)
-        self.canvasView = CanvasHostView(frame: NSRect(origin: .zero, size: initialFrame.size), metalLayer: compositor.layer)
+        self.canvasView = CanvasHostView(frame: NSRect(origin: .zero, size: initialFrame.size), compositor: compositor)
 
         super.init(
             contentRect: initialFrame,
@@ -115,17 +115,19 @@ public final class CanvasWindow: NSPanel {
 }
 
 private final class CanvasHostView: NSView {
-    private let metalLayer: CAMetalLayer
+    private let compositor: DisplayCompositor
+    private let backingLayer: CALayer
     private var cursorLayer: CALayer?
     private var liveScale: CGFloat?
     private var lastCursorProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
     private var lastCanvasSizePx: CGSize = .zero
 
-    init(frame: NSRect, metalLayer: CAMetalLayer) {
-        self.metalLayer = metalLayer
+    init(frame: NSRect, compositor: DisplayCompositor) {
+        self.compositor = compositor
+        self.backingLayer = compositor.rootLayer
         super.init(frame: frame)
-        // Use the CAMetalLayer directly as this view's backing layer (not a sublayer) so WindowServer can
-        // promote the full-bleed canvas to Direct-to-Display scanout with zero extra compositor copy.
+        // Use the compositor's rootLayer directly as this view's backing layer (not a sublayer) so WindowServer
+        // can promote the full-bleed canvas to Direct-to-Display / hardware DCP plane scanout with zero extra copy.
         wantsLayer = true
         layerContentsRedrawPolicy = .never
     }
@@ -133,7 +135,7 @@ private final class CanvasHostView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
     override func makeBackingLayer() -> CALayer {
-        metalLayer
+        backingLayer
     }
 
     private func ensureCursorLayer() -> CALayer {
@@ -151,7 +153,7 @@ private final class CanvasHostView: NSView {
             "contentsScale": NSNull(),
         ]
         cl.contentsScale = liveScale ?? window?.backingScaleFactor ?? 2.0
-        metalLayer.addSublayer(cl)
+        backingLayer.addSublayer(cl)
         cursorLayer = cl
         return cl
     }
@@ -204,9 +206,10 @@ private final class CanvasHostView: NSView {
         liveScale = clamped
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        metalLayer.contentsScale = clamped
+        backingLayer.contentsScale = clamped
         cursorLayer?.contentsScale = clamped
         CATransaction.commit()
+        compositor.updateRootLayout(bounds: bounds, scale: clamped)
     }
 
     override func layout() {
@@ -214,9 +217,10 @@ private final class CanvasHostView: NSView {
         let scale = liveScale ?? window?.backingScaleFactor ?? 1
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        metalLayer.contentsScale = scale
+        backingLayer.contentsScale = scale
         cursorLayer?.contentsScale = scale
         CATransaction.commit()
+        compositor.updateRootLayout(bounds: bounds, scale: scale)
         if lastCursorProjected.visible {
             updateCursorPosition(lastCursorProjected, canvasSizePx: lastCanvasSizePx)
         }

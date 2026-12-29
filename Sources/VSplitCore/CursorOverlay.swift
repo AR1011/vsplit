@@ -172,11 +172,17 @@ public final class CursorOverlayTracker {
 
     private func installPollTimer(idle: Bool) {
         shapeTimer?.invalidate()
+        shapeTimer = nil
         isIdlePolling = idle
+        if idle {
+            // Suspend polling completely when the pointer is stationary (0 Hz wakeups on an idle desktop;
+            // wakes immediately on the next global/local NSEvent mouse move or programmatic refresh).
+            return
+        }
         // 60 Hz during active pointer movement (catches Mission Control / menu tracking where NSEvent monitors pause),
-        // dropping automatically to 10 Hz after 0.5s of pointer stillness to cut idle main-runloop wakeups by 6x.
-        let interval: TimeInterval = idle ? 0.1 : (1.0 / 60.0)
-        let shapeStride: UInt64 = idle ? 1 : ((CursorSeedBridge.currentSeed != nil) ? 2 : 6)
+        // suspending automatically after 0.6s of pointer stillness.
+        let interval: TimeInterval = 1.0 / 60.0
+        let shapeStride: UInt64 = (CursorSeedBridge.currentSeed != nil) ? 2 : 6
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.pollTickCount &+= 1
@@ -184,12 +190,10 @@ public final class CursorOverlayTracker {
             let moved = abs(loc.x - self.lastMouseCocoa.x) > 0.1 || abs(loc.y - self.lastMouseCocoa.y) > 0.1
             if moved {
                 self.lastMovementSec = CACurrentMediaTime()
-                if self.isIdlePolling {
-                    self.installPollTimer(idle: false)
-                }
                 self.emitCurrentPosition(force: false, explicitCocoa: loc)
-            } else if !self.isIdlePolling && (CACurrentMediaTime() - self.lastMovementSec) > 0.5 {
+            } else if (CACurrentMediaTime() - self.lastMovementSec) > 0.6 {
                 self.installPollTimer(idle: true)
+                return
             }
             if self.pollTickCount % shapeStride == 0 {
                 self.pollCursorShape(force: false)
@@ -221,6 +225,15 @@ public final class CursorOverlayTracker {
         lastCursorSeed = nil
         lastShapeHash = nil
         lastProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
+    }
+
+    /// Re-engages active 60 Hz fallback polling (e.g., on Mission Control entry where NSEvent monitors may pause).
+    public func wakePolling() {
+        guard !virtualIDs.isEmpty else { return }
+        lastMovementSec = CACurrentMediaTime()
+        if isIdlePolling || shapeTimer == nil {
+            installPollTimer(idle: false)
+        }
     }
 
     public func refreshBounds() {

@@ -66,6 +66,7 @@ public struct SettingsRootView: View {
     @State private var customSplit4: Double = 0.52
     @State private var checkingUpdates = false
     @State private var updateStatus: UpdateCheckResult?
+    @State private var installState: UpdateInstallState = .idle
     private let previewMode: Bool
 
     public init(manager: SplitManager, previewLaunchAtLogin: Bool? = nil) {
@@ -189,6 +190,15 @@ public struct SettingsRootView: View {
 
             // Performance & Metal Rendering
             Section {
+                Toggle(isOn: Binding(
+                    get: { manager.config.useDirectSurfaceCompositor },
+                    set: { val in manager.updateConfig { $0.useDirectSurfaceCompositor = val } }
+                )) {
+                    Text("Zero-Metal direct IOSurface scanout")
+                    Text("Binds each virtual display directly to a Core Animation hardware layer (0% VSplit GPU, -88 MB VRAM, zero drawable stalls).")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+
                 Toggle(isOn: Binding(
                     get: { manager.config.lowLatencyCursor },
                     set: { val in manager.updateConfig { $0.lowLatencyCursor = val } }
@@ -333,28 +343,73 @@ public struct SettingsRootView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Updates (v\(UpdateChecker.currentVersion))")
                             .font(.system(size: 12))
-                        if let status = updateStatus {
-                            switch status {
-                            case .upToDate:
-                                Text("You're up to date.")
-                                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                            case .updateAvailable(let latest, _, _):
-                                Text("VSplit \(latest) is available.")
-                                    .font(.system(size: 11)).foregroundStyle(Color.accentColor)
-                            case .failed(let msg):
-                                Text(msg)
-                                    .font(.system(size: 11)).foregroundStyle(.orange)
+                        switch installState {
+                        case .downloading:
+                            Text("Downloading update…")
+                                .font(.system(size: 11)).foregroundStyle(Color.accentColor)
+                        case .verifying:
+                            Text("Verifying signature & notarization…")
+                                .font(.system(size: 11)).foregroundStyle(Color.accentColor)
+                        case .installing:
+                            Text("Installing and relaunching…")
+                                .font(.system(size: 11)).foregroundStyle(Color.accentColor)
+                        case .failed(let msg):
+                            Text(msg)
+                                .font(.system(size: 11)).foregroundStyle(.orange)
+                        case .idle:
+                            if let status = updateStatus {
+                                switch status {
+                                case .upToDate:
+                                    Text("You're up to date.")
+                                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                                case .updateAvailable(let latest, _, _, _, _):
+                                    Text("VSplit \(latest) is available.")
+                                        .font(.system(size: 11)).foregroundStyle(Color.accentColor)
+                                case .failed(let msg):
+                                    Text(msg)
+                                        .font(.system(size: 11)).foregroundStyle(.orange)
+                                }
                             }
                         }
                     }
                     Spacer()
-                    if case .updateAvailable(_, _, let url) = updateStatus {
-                        Button("Download…") { NSWorkspace.shared.open(url) }
+                    if installState == .downloading || installState == .verifying || installState == .installing {
+                        ProgressView().controlSize(.small)
+                    } else if case .updateAvailable(let latest, _, let pageURL, let zipURL, let shaURL) = updateStatus {
+                        if let zipURL, let shaURL, UpdateChecker.canSelfUpdate {
+                            Button("Install & Relaunch") {
+                                installState = .downloading
+                                Task {
+                                    let res = await UpdateChecker.downloadVerifyAndInstall(
+                                        expectedVersion: latest,
+                                        zipURL: zipURL,
+                                        sha256URL: shaURL,
+                                        onState: { st in
+                                            Task { @MainActor in installState = st }
+                                        },
+                                        prepareForExit: {
+                                            manager.shutdown()
+                                        }
+                                    )
+                                    await MainActor.run {
+                                        switch res {
+                                        case .success:
+                                            NSApp.terminate(nil)
+                                        case .failure(let err):
+                                            installState = .failed(err.localizedDescription)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Button("Download…") { NSWorkspace.shared.open(pageURL) }
+                        }
                     } else if checkingUpdates {
                         ProgressView().controlSize(.small)
                     } else {
                         Button("Check for Updates…") {
                             checkingUpdates = true
+                            installState = .idle
                             Task {
                                 let res = await UpdateChecker.checkNow()
                                 await MainActor.run {

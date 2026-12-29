@@ -445,6 +445,7 @@ runTest("VSplitConfig lossy profile decoding and virtualRefreshCap round-trip") 
     check(decoded.profiles["GOOD-UUID"]?.layout == .even3, "valid profile decoded intact")
     check(decoded.virtualRefreshCap == .hz60, "virtualRefreshCap decodes hz60")
     check(decoded.decoupledCursorLayer == true, "decoupledCursorLayer defaults to true for backward compatibility")
+    check(decoded.useDirectSurfaceCompositor == true, "useDirectSurfaceCompositor defaults to true for backward compatibility")
 }
 
 runTest("UpdateChecker semver comparison and strict release URL validation") {
@@ -467,6 +468,11 @@ runTest("UpdateChecker semver comparison and strict release URL validation") {
     check(UpdateChecker.validatedReleaseURL("https://github.com:8443/AR1011/vsplit/releases/tag/v0.2.4") == nil, "rejects nonstandard port")
     check(UpdateChecker.validatedReleaseURL("https://user@github.com/AR1011/vsplit/releases/tag/v0.2.4") == nil, "rejects embedded credentials")
     check(UpdateChecker.validatedReleaseURL("https://github.com/AR1011/vsplit/issues/1") == nil, "rejects non-release path")
+    check(UpdateChecker.validatedDownloadURL("https://github.com/AR1011/vsplit/releases/download/v0.2.5/VSplit-0.2.5.zip") != nil, "accepts canonical release asset download URL")
+    check(UpdateChecker.validatedDownloadURL("https://github.com/AR1011/vsplit/releases/download/../tag/v0.2.5") == nil, "rejects download path traversal")
+    let sampleSums = "0a55acf451fc2880acfabaeb2dba4df408764edcf7a7a739b973efabc5c732c4  VSplit-0.2.5.zip\n"
+    check(UpdateChecker.parseSHA256(forFilename: "VSplit-0.2.5.zip", in: sampleSums) == "0a55acf451fc2880acfabaeb2dba4df408764edcf7a7a739b973efabc5c732c4", "parses SHA256SUMS accurately")
+    check(UpdateChecker.parseSHA256(forFilename: "Other.zip", in: sampleSums) == nil, "returns nil for missing SHA256SUMS filename")
 }
 
 runTest("WindowGather detects stranded windows on parked physical display accurately") {

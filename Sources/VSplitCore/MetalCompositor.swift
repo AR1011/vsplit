@@ -46,8 +46,10 @@ public struct CompositorStats: Equatable, Sendable {
 
 /// Zero-copy Metal compositor that draws 2–4 virtual display IOSurfaces into a single CAMetalLayer covering
 /// the physical monitor in one GPU render pass.
-public final class MetalCompositor {
+public final class MetalCompositor: DisplayCompositor {
     public let layer = CAMetalLayer()
+    public var rootLayer: CALayer { layer }
+    public func updateRootLayout(bounds: CGRect, scale: CGFloat) {}
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue

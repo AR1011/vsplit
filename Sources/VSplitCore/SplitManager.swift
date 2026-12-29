@@ -88,7 +88,7 @@ public final class SplitManager: ObservableObject {
     private let cursorOverlay = CursorOverlayTracker()
 
     private var captures: [PaneCapture] = []
-    private var compositor: MetalCompositor?
+    private var compositor: DisplayCompositor?
     private var canvasWindow: CanvasWindow?
 
     /// Tracks the target physical monitor during both `.activating` and `.active` so switching monitors or
@@ -143,6 +143,8 @@ public final class SplitManager: ObservableObject {
     private let auditQueue = DispatchQueue(label: "dev.vsplit.audit", qos: .utility)
     private var auditInFlight = false
     private var missionControlHoldUntil: Date = .distantPast
+    private var auditFastUntil: Date = .distantPast
+    private var lastAuditTickAt: Date = .distantPast
     private var lastMissionControlActive = false
     private var lastStallRecoveryAt: Date = .distantPast
     private var activeActivityToken: NSObjectProtocol?
@@ -614,12 +616,14 @@ public final class SplitManager: ObservableObject {
            case .active(let info) = state, !isSystemPaused {
             // Rebuilding virtual displays ensures native pixel cap, refresh cap, and wide-gamut Display P3 primaries update cleanly.
             activate(display: info.physical, layout: info.layout, saveProfile: false, force: true)
-        } else if (old.displaySyncEnabled != config.displaySyncEnabled
+        } else if (old.useDirectSurfaceCompositor != config.useDirectSurfaceCompositor
+            || old.displaySyncEnabled != config.displaySyncEnabled
             || old.lowLatencyCursor != config.lowLatencyCursor
             || old.decoupledCursorLayer != config.decoupledCursorLayer
             || old.directColorScanout != config.directColorScanout),
            case .active(let info) = state, !isSystemPaused {
-            // Rebuilding the compositor gives CAMetalLayer a clean switch between CAMetalDisplayLink and immediate present.
+            // Rebuilding the compositor gives CanvasWindow a clean switch between Direct IOSurface CALayer,
+            // CAMetalDisplayLink, and immediate Metal present.
             _ = restartPipelineForActiveSession(info)
         }
     }
@@ -881,17 +885,29 @@ public final class SplitManager: ObservableObject {
         let canvasW = info.panes.map { $0.canvasRectPx.maxX }.max() ?? CGFloat(display.pixelWidth)
         let canvasH = info.panes.map { $0.canvasRectPx.maxY }.max() ?? CGFloat(display.pixelHeight)
 
-        guard let comp = MetalCompositor(
-            physicalDisplayID: display.displayID,
-            canvasSizePx: CGSize(width: canvasW, height: canvasH),
-            paneRectsPx: info.panes.map(\.canvasRectPx),
-            refreshRate: display.refreshRate,
-            colorSpace: layerColorSpace,
-            displaySyncEnabled: config.displaySyncEnabled,
-            tenBit: config.tenBitColor,
-            showSeamDivider: config.showSeamDivider
-        ) else {
-            return false
+        let comp: DisplayCompositor
+        if config.useDirectSurfaceCompositor {
+            comp = DirectSurfaceCompositor(
+                canvasSizePx: CGSize(width: canvasW, height: canvasH),
+                paneRectsPx: info.panes.map(\.canvasRectPx),
+                refreshRate: display.refreshRate,
+                displaySyncEnabled: config.displaySyncEnabled,
+                showSeamDivider: config.showSeamDivider
+            )
+        } else {
+            guard let metalComp = MetalCompositor(
+                physicalDisplayID: display.displayID,
+                canvasSizePx: CGSize(width: canvasW, height: canvasH),
+                paneRectsPx: info.panes.map(\.canvasRectPx),
+                refreshRate: display.refreshRate,
+                colorSpace: layerColorSpace,
+                displaySyncEnabled: config.displaySyncEnabled,
+                tenBit: config.tenBitColor,
+                showSeamDivider: config.showSeamDivider
+            ) else {
+                return false
+            }
+            comp = metalComp
         }
 
         comp.onStats = { [weak self] newStats in
@@ -949,11 +965,21 @@ public final class SplitManager: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: watchdog)
 
         // Start unified low-latency cursor tracker when enabled (captures run with showsCursor = false).
-        // When `decoupledCursorLayer` is enabled, pointer updates move an independent CALayer sublayer with
-        // ZERO Metal redraws on static desktops; otherwise the pointer blends inside the Metal render pass.
+        // - In DirectSurfaceCompositor mode, cursor updates coalesce into the SAME CATransaction as pane surfaces
+        //   (0 Metal redraws, 0 CARenderServer IPC storms).
+        // - In MetalCompositor mode, `decoupledCursorLayer` moves an independent CALayer sublayer (0 Metal redraws
+        //   on static desktops) or blends inside Metal when disabled.
         if config.lowLatencyCursor {
             let canvasSize = CGSize(width: canvasW, height: canvasH)
-            if config.decoupledCursorLayer {
+            if config.useDirectSurfaceCompositor {
+                window.clearCursorLayer()
+                cursorOverlay.onShapeChange = { [weak comp] snap in
+                    comp?.updateCursorShape(snap)
+                }
+                cursorOverlay.onPositionChange = { [weak comp] proj in
+                    comp?.updateCursorPosition(proj)
+                }
+            } else if config.decoupledCursorLayer {
                 comp.clearMetalCursor()
                 cursorOverlay.onShapeChange = { [weak window] snap in
                     window?.updateCursorShape(snap)
@@ -978,11 +1004,16 @@ public final class SplitManager: ObservableObject {
 
         var streams: [PaneCapture] = []
         let initialThrottle: Double? = lastMissionControlActive ? 60.0 : nil
+        // In Direct-to-Display / DirectSurface fast path, omit forced SCK color conversion so SCK passes
+        // through the virtual display's native IOSurface without an extra full-screen color-matching GPU pass.
+        let captureColorSpace: CFString? = canonicalName
+        let captureQueueDepth = 4
         for vd in virtuals {
             let cap = makePaneCapture(
                 vd: vd,
                 comp: comp,
-                canonicalName: canonicalName,
+                canonicalName: captureColorSpace,
+                queueDepth: captureQueueDepth,
                 gen: gen,
                 pipeTok: pipeTok,
                 initialThrottledFPS: (vd.spec.refreshRate > 61.0) ? initialThrottle : nil
@@ -997,21 +1028,25 @@ public final class SplitManager: ObservableObject {
 
     private func makePaneCapture(
         vd: VirtualDisplay,
-        comp: MetalCompositor,
-        canonicalName: CFString,
+        comp: DisplayCompositor,
+        canonicalName: CFString?,
+        queueDepth: Int,
         gen: UInt64,
         pipeTok: UInt64,
         initialThrottledFPS: Double?
     ) -> PaneCapture {
+        let needsScaling = (vd.spec.captureWidth != vd.spec.pixelWidth || vd.spec.captureHeight != vd.spec.pixelHeight)
         let cap = PaneCapture(
             paneIndex: vd.spec.index,
             displayID: vd.displayID,
             pixelWidth: vd.spec.captureWidth,
             pixelHeight: vd.spec.captureHeight,
+            needsScaling: needsScaling,
             refreshRate: vd.spec.refreshRate,
             tenBit: config.tenBitColor,
             showsCursor: !config.lowLatencyCursor,
             colorSpaceName: canonicalName,
+            queueDepth: queueDepth,
             initialThrottledFPS: initialThrottledFPS
         )
         cap.onFrame = { [weak comp] index, pb, capturedSec in
@@ -1119,6 +1154,8 @@ public final class SplitManager: ObservableObject {
         let canonicalName: CFString = (config.tenBitColor || physCS.isWideGamutRGB)
             ? CGColorSpace.displayP3
             : CGColorSpace.sRGB
+        let captureColorSpace: CFString? = canonicalName
+        let captureQueueDepth = 4
         let throttle: Double? = lastMissionControlActive ? 60.0 : nil
         for cap in captures { cap.stop() }
         var fresh: [PaneCapture] = []
@@ -1126,7 +1163,8 @@ public final class SplitManager: ObservableObject {
             let cap = makePaneCapture(
                 vd: vd,
                 comp: comp,
-                canonicalName: canonicalName,
+                canonicalName: captureColorSpace,
+                queueDepth: captureQueueDepth,
                 gen: gen,
                 pipeTok: pipeTok,
                 initialThrottledFPS: (vd.spec.refreshRate > 61.0) ? throttle : nil
@@ -1246,10 +1284,12 @@ public final class SplitManager: ObservableObject {
 
     private func engageMissionControlThrottle(holdSeconds: TimeInterval, reason: String) {
         guard !isSystemPaused, case .active(let info) = state else { return }
-        let newUntil = Date().addingTimeInterval(holdSeconds)
+        let now = Date()
+        let newUntil = now.addingTimeInterval(holdSeconds)
         if newUntil > missionControlHoldUntil {
             missionControlHoldUntil = newUntil
         }
+        auditFastUntil = max(auditFastUntil, now.addingTimeInterval(3.0))
         applyMissionControlState(active: true, info: info, trigger: reason)
     }
 
@@ -1257,14 +1297,16 @@ public final class SplitManager: ObservableObject {
         guard active != lastMissionControlActive else { return }
         lastMissionControlActive = active
         if active {
-            Log.info("mission control: active (\(trigger)); pacing capture & Metal at 60 fps")
+            Log.info("mission control: active (\(trigger)); pacing capture & compositor at 60 fps")
             WindowGather.cancelPendingMigrations()
+            cursorOverlay.wakePolling()
             compositor?.setTransientVSync(true)
             for cap in captures where cap.refreshRate > 61.0 {
                 cap.setThrottledFPS(60.0)
             }
         } else {
             Log.info("mission control: ended; restoring native \(Int(info.physical.refreshRate.rounded())) Hz")
+            auditFastUntil = max(auditFastUntil, Date().addingTimeInterval(2.0))
             compositor?.setTransientVSync(false)
             for cap in captures where cap.refreshRate > 61.0 {
                 cap.setThrottledFPS(nil)
@@ -1279,10 +1321,19 @@ public final class SplitManager: ObservableObject {
         }
     }
 
-    private func runActiveMonitorTick(expectedGen: UInt64, expectedPipeTok: UInt64) {
+    private func runActiveMonitorTick(expectedGen: UInt64, expectedPipeTok: UInt64, force: Bool = false) {
         guard generation == expectedGen, pipelineToken == expectedPipeTok,
               !isSystemPaused, case .active(let info) = state else { return }
         guard !auditInFlight else { return }
+
+        // Adaptive audit pacing: fast (0.35s) during Mission Control, stranded-window rescue, or right after
+        // Space switches/shortcuts; relaxes to 1.4s when steady-state idle to reduce WindowServer IPC lock traffic.
+        let now = Date()
+        let wantsFast = force || lastMissionControlActive || !strandedWindowApps.isEmpty || now < auditFastUntil
+        if !wantsFast && now.timeIntervalSince(lastAuditTickAt) < 1.35 {
+            return
+        }
+        lastAuditTickAt = now
         auditInFlight = true
         let physicalID = info.physical.displayID
 
@@ -1429,6 +1480,8 @@ public final class SplitManager: ObservableObject {
                 let canonicalName: CFString = (self.config.tenBitColor || physCS.isWideGamutRGB)
                     ? CGColorSpace.displayP3
                     : CGColorSpace.sRGB
+                let captureColorSpace: CFString? = canonicalName
+                let captureQueueDepth = 4
                 let vds = self.virtualDisplays.displays
                 let activeThrottle: Double? = self.lastMissionControlActive ? 60.0 : nil
                 var restarted = 0
@@ -1439,7 +1492,8 @@ public final class SplitManager: ObservableObject {
                     let replacement = self.makePaneCapture(
                         vd: vds[idx],
                         comp: comp,
-                        canonicalName: canonicalName,
+                        canonicalName: captureColorSpace,
+                        queueDepth: captureQueueDepth,
                         gen: expectedGen,
                         pipeTok: expectedPipeTok,
                         initialThrottledFPS: (vds[idx].spec.refreshRate > 61.0) ? activeThrottle : nil

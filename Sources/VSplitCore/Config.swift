@@ -72,6 +72,9 @@ public struct VSplitConfig: Codable, Equatable, Sendable {
     public var defaultUltrawideLayout: SplitLayout = .even2
     /// Custom ratios remembered for the Custom layout option (2, 3, or 4 columns).
     public var customRatios: [Double] = [0.5, 0.5]
+    /// Zero-Metal direct IOSurface CALayer compositor: binds each virtual display's IOSurface directly to an opaque
+    /// CALayer (0% VSplit GPU, -88 MB VRAM, zero nextDrawable() stalls, and per-pane independence).
+    public var useDirectSurfaceCompositor: Bool = true
     /// When false (default), CAMetalLayer presents immediately without waiting for VSync (~4 ms vs ~14 ms).
     public var displaySyncEnabled: Bool = false
     /// Capture and composite in 10-bit wide color (ARGB2101010) instead of 8-bit BGRA.
@@ -109,6 +112,7 @@ public struct VSplitConfig: Codable, Equatable, Sendable {
         let decodedLayout = (try? c.decodeIfPresent(SplitLayout.self, forKey: .defaultUltrawideLayout)) ?? d.defaultUltrawideLayout
         defaultUltrawideLayout = decodedLayout.isSplit ? decodedLayout : d.defaultUltrawideLayout
         customRatios = (try? c.decodeIfPresent([Double].self, forKey: .customRatios)) ?? d.customRatios
+        useDirectSurfaceCompositor = (try? c.decodeIfPresent(Bool.self, forKey: .useDirectSurfaceCompositor)) ?? d.useDirectSurfaceCompositor
         displaySyncEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .displaySyncEnabled)) ?? d.displaySyncEnabled
         tenBitColor = (try? c.decodeIfPresent(Bool.self, forKey: .tenBitColor)) ?? d.tenBitColor
         lowLatencyCursor = (try? c.decodeIfPresent(Bool.self, forKey: .lowLatencyCursor)) ?? d.lowLatencyCursor

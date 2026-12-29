@@ -317,6 +317,7 @@ private enum CLIMode {
             var simHiDPI = false
             var animate = false
             var vsync = false
+            var directSurface = true
             var decoupledCursor = true
             var directScanout = false
             var cap60Hz = false
@@ -345,6 +346,10 @@ private enum CLIMode {
                     animate = true
                 case "--vsync":
                     vsync = true
+                case "--direct-surface":
+                    directSurface = true
+                case "--metal-compositor":
+                    directSurface = false
                 case "--metal-cursor":
                     decoupledCursor = false
                 case "--layer-cursor":
@@ -373,6 +378,7 @@ private enum CLIMode {
                     simHiDPI: simHiDPI,
                     animate: animate,
                     vsync: vsync,
+                    directSurface: directSurface,
                     decoupledCursor: decoupledCursor,
                     directScanout: directScanout,
                     cap60Hz: cap60Hz,
@@ -625,6 +631,7 @@ private enum CLIMode {
         simHiDPI: Bool,
         animate: Bool,
         vsync: Bool,
+        directSurface: Bool,
         decoupledCursor: Bool,
         directScanout: Bool,
         cap60Hz: Bool,
@@ -668,6 +675,7 @@ private enum CLIMode {
         }
 
         var cfg = VSplitConfig()
+        cfg.useDirectSurfaceCompositor = directSurface
         cfg.displaySyncEnabled = vsync
         cfg.decoupledCursorLayer = decoupledCursor
         cfg.directColorScanout = directScanout
