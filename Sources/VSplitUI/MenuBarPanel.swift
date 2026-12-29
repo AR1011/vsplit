@@ -112,8 +112,11 @@ public final class StatusPanelController: NSObject, NSWindowDelegate {
         show()
     }
 
+    public var isVisible: Bool { panel.isVisible }
+
     public func show() {
         manager.refreshDisplays()
+        manager.syncPublishedStats()
         place()
         panel.makeKeyAndOrderFront(nil)
         item.button?.highlight(true)

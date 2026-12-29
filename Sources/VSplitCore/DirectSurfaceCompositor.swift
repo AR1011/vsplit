@@ -72,7 +72,6 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
     private var oldestPendingCaptureSec: Double = 0
     private var dirtyPaneMask: UInt64 = 0
     private var presentedPaneMask: UInt64 = 0
-    private var lastPaneCommitSec: Double = 0
     private var lastCursorCommitSec: Double = 0
     private var pacedRetryScheduled = false
     private var transientVSync = false
@@ -85,6 +84,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
     private var cursorImageDirty = false
     private var cursorProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
     private var cursorPosDirty = false
+    private var lastCursorBoundsSize: CGSize = .zero
 
     // Layout geometry (protected by `lock`)
     private var rootBounds: CGRect = .zero
@@ -501,24 +501,13 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             guard hasWork else { return .none }
 
             if enforcePacing {
-                // Decouple pane-frame commits from cursor-only commits:
-                // - Real pane frames are already hardware-paced by ScreenCaptureKit; use a short 0.30/Hz batch window
-                //   against `lastPaneCommitSec` so multi-pane bursts coalesce cleanly while cursor movement NEVER
-                //   delays or drops incoming pane frames (`coalesced`).
-                // - Cursor-only moves coalesce at <= display refresh rate against `lastCursorCommitSec` so high-polling
-                //   mice (240-1000 Hz) never flood CARenderServer.
-                if dirtyPaneMask != 0 {
-                    let minPaneInterval = 0.30 / refreshRate
-                    let elapsed = max(0, now - lastPaneCommitSec)
-                    if elapsed < minPaneInterval {
-                        if !pacedRetryScheduled {
-                            pacedRetryScheduled = true
-                            return .delay(minPaneInterval - elapsed)
-                        }
-                        return .none
-                    }
-                } else {
-                    let minCursorInterval = 0.90 / refreshRate
+                // Pane frames are already hardware-paced by ScreenCaptureKit and naturally coalesced by
+                // `DispatchSourceUserDataOr` during `CATransaction.flush()` — commit them immediately with zero
+                // artificial timer delay (eliminating asyncAfter jitter and coalesced frame drops).
+                // Only rate-limit cursor-only commits against `lastCursorCommitSec` so high-polling mice (240-1000 Hz)
+                // never flood CARenderServer on a static desktop.
+                if dirtyPaneMask == 0 {
+                    let minCursorInterval = 0.85 / refreshRate
                     let elapsed = max(0, now - lastCursorCommitSec)
                     if elapsed < minCursorInterval {
                         if !pacedRetryScheduled {
@@ -531,9 +520,6 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
             }
 
             pacedRetryScheduled = false
-            if dirtyPaneMask != 0 {
-                lastPaneCommitSec = now
-            }
             if cursorImageDirty || cursorPosDirty {
                 lastCursorCommitSec = now
             }
@@ -610,9 +596,15 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
                         let h = max(1, r.height * scaleY)
                         let x = r.minX * scaleX
                         let y = bounds.height - r.maxY * scaleY
-                        cursorLayer.frame = CGRect(x: x, y: y, width: w, height: h)
-                        cursorLayer.isHidden = false
-                    } else {
+                        if abs(w - lastCursorBoundsSize.width) > 0.01 || abs(h - lastCursorBoundsSize.height) > 0.01 {
+                            cursorLayer.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+                            lastCursorBoundsSize = CGSize(width: w, height: h)
+                        }
+                        cursorLayer.position = CGPoint(x: x + w * 0.5, y: y + h * 0.5)
+                        if cursorLayer.isHidden {
+                            cursorLayer.isHidden = false
+                        }
+                    } else if !cursorLayer.isHidden {
                         cursorLayer.isHidden = true
                     }
                 }

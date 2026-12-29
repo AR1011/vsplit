@@ -16,6 +16,7 @@ public final class SettingsWindowController {
 
     public func show() {
         manager.refreshDisplays()
+        manager.syncPublishedStats()
         if let window {
             ensureWindowOffParkedDisplay(window)
             window.makeKeyAndOrderFront(nil)

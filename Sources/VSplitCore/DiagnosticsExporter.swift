@@ -67,14 +67,15 @@ public enum DiagnosticsExporter {
         out.append("")
 
         if case .active(let info) = manager.state {
+            let liveStats = manager.latestStats
             out.append("Active Split Session:")
             out.append("  layout=\(info.layout.shortTitle) target=\"\(info.physical.name)\" (id=\(info.physical.displayID))")
-            out.append("  backend=\(manager.activeCompositorBackend.rawValue) compositeFPS=\(String(format: "%.1f", manager.stats.compositeFPS)) lat=\(String(format: "%.1f/%.1f/%.1f", manager.stats.medianLatencyMs, manager.stats.p95LatencyMs, manager.stats.maxLatencyMs))ms commitMax=\(String(format: "%.1f", manager.stats.maxCommitMs))ms coalesced=\(manager.stats.coalescedFrames) dropped=\(manager.stats.droppedFrames) cur=\(Int(manager.stats.cursorCommitsPerSec.rounded()))/s")
+            out.append("  backend=\(manager.activeCompositorBackend.rawValue) compositeFPS=\(String(format: "%.1f", liveStats.compositeFPS)) lat=\(String(format: "%.1f/%.1f/%.1f", liveStats.medianLatencyMs, liveStats.p95LatencyMs, liveStats.maxLatencyMs))ms commitMax=\(String(format: "%.1f", liveStats.maxCommitMs))ms coalesced=\(liveStats.coalescedFrames) dropped=\(liveStats.droppedFrames) cur=\(Int(liveStats.cursorCommitsPerSec.rounded()))/s")
             let targets = manager.paneTargetRefreshRates
             for (idx, pane) in info.panes.enumerated() {
                 let vid: CGDirectDisplayID = idx < info.virtualDisplayIDs.count ? info.virtualDisplayIDs[idx] : 0
                 let targetHz = idx < targets.count ? targets[idx] : pane.refreshRate
-                let measuredFPS = idx < manager.stats.paneFPS.count ? String(format: "%.1f", manager.stats.paneFPS[idx]) : "-"
+                let measuredFPS = idx < liveStats.paneFPS.count ? String(format: "%.1f", liveStats.paneFPS[idx]) : "-"
                 let liveModeDesc = describeLiveDisplayMode(vid)
                 let paneLine = [
                     "  pane[\(idx)] id=\(vid)",

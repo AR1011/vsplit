@@ -156,6 +156,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.shouldHideOnDismiss = { [weak self] in
             !(self?.settingsController.isVisible ?? false)
         }
+        manager.hasVisibleStatsUI = { [weak self] in
+            (self?.panelController.isVisible ?? false) || (self?.settingsController.isVisible ?? false)
+        }
 
         stateCancellable = manager.$state
             .receive(on: DispatchQueue.main)

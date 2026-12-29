@@ -67,6 +67,8 @@ public final class SplitManager: ObservableObject {
     @Published public var selectedDisplayUUID: String?
     @Published public private(set) var state: SplitState = .inactive
     @Published public private(set) var stats: CompositorStats = .empty
+    /// Latest live compositor stats updated every second without triggering SwiftUI re-renders when all UI windows are closed.
+    public private(set) var latestStats: CompositorStats = .empty
     @Published public private(set) var activeCompositorBackend: CompositorBackend = .direct
     @Published public private(set) var paneTargetRefreshRates: [Double] = []
     @Published public private(set) var hasScreenRecording: Bool = false
@@ -84,6 +86,9 @@ public final class SplitManager: ObservableObject {
 
     /// Optional factory provided by the UI layer to install a SwiftUI stats overlay on the CanvasWindow.
     public var overlayViewFactory: ((SplitManager) -> NSView)?
+    /// Optional predicate provided by the UI layer reporting whether any SwiftUI window displaying live `stats` is visible.
+    /// When `false` and `showStatsOverlay` is off, `latestStats` still updates for diagnostics/logging without waking SwiftUI.
+    public var hasVisibleStatsUI: (() -> Bool)?
 
     /// Optional simulated physical display ID used only in CLI test/benchmark modes.
     public var simulatedPhysicalID: CGDirectDisplayID?
@@ -184,6 +189,7 @@ public final class SplitManager: ObservableObject {
         self.selectedDisplayUUID = selectedUUID ?? previewDisplays.first?.uuid
         self.state = state
         self.stats = stats
+        self.latestStats = stats
         self.activeCompositorBackend = config.useDirectSurfaceCompositor ? .direct : .metal
         if case .active(let info) = state {
             self.paneTargetRefreshRates = info.panes.map(\.refreshRate)
@@ -575,6 +581,7 @@ public final class SplitManager: ObservableObject {
         evacuatedPhysicalUUID = nil
         strandedWindowApps = []
         paneTargetRefreshRates = []
+        latestStats = .empty
         stats = .empty
 
         if clearStandby {
@@ -688,8 +695,18 @@ public final class SplitManager: ObservableObject {
         }
     }
 
+    /// Pushes the latest sampled stats into `@Published var stats` (called when opening Menu Bar or Settings UI).
+    public func syncPublishedStats() {
+        if stats != latestStats {
+            stats = latestStats
+        }
+    }
+
     public func toggleStatsOverlay() {
         updateConfig { $0.showStatsOverlay.toggle() }
+        if config.showStatsOverlay {
+            syncPublishedStats()
+        }
     }
 
     /// Manually checks GitHub Releases for a newer version of VSplit and publishes `updateStatus`.
@@ -1012,7 +1029,9 @@ public final class SplitManager: ObservableObject {
         comp.onStats = { [weak self] newStats in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == gen, self.pipelineToken == pipeTok else { return }
-                if self.stats != newStats {
+                self.latestStats = newStats
+                let uiNeedsStats = self.config.showStatsOverlay || (self.hasVisibleStatsUI?() ?? true)
+                if uiNeedsStats && self.stats != newStats {
                     self.stats = newStats
                 }
                 self.logPerformanceMetricsIfNeeded(newStats)
@@ -1324,6 +1343,7 @@ public final class SplitManager: ObservableObject {
             evacuatedPhysicalUUID = nil
             strandedWindowApps = []
             paneTargetRefreshRates = []
+            latestStats = .empty
             stats = .empty
             state = .error("Failed to restart split rendering on \(info.physical.name). Physical display restored.")
             return false
