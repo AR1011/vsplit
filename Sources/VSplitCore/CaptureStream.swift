@@ -4,6 +4,7 @@ import CoreVideo
 import Foundation
 import QuartzCore
 import ScreenCaptureKit
+import os.lock
 
 /// Captures one virtual display via ScreenCaptureKit as zero-copy IOSurface-backed pixel buffers.
 /// All mutable lifecycle state (`cancelled`, `stream`, callbacks) is synchronized by `stateLock`.
@@ -19,7 +20,7 @@ public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, Pane
     public let colorSpaceName: CFString?
     public let queueDepth: Int
 
-    private let stateLock = NSLock()
+    private let stateLock = OSAllocatedUnfairLock()
     private var _onFrame: ((Int, CVPixelBuffer, Double) -> Void)?
     private var _onFirstCompleteFrame: ((Int) -> Void)?
     private var _onPermissionDenied: (() -> Void)?
@@ -147,7 +148,7 @@ public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, Pane
         for attempt in 0..<25 {
             if isCancelled { return }
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
                 if isCancelled { return }
                 if let scDisplay = content.displays.first(where: { $0.displayID == displayID }) {
                     try await startStream(scDisplay)
@@ -344,8 +345,12 @@ public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, Pane
               let rawDictPtr = CFArrayGetValueAtIndex(cfArray, 0) else {
             return
         }
+        let dictRef = Unmanaged<CFTypeRef>.fromOpaque(rawDictPtr).takeUnretainedValue()
+        guard CFGetTypeID(dictRef) == CFDictionaryGetTypeID() else { return }
         let cfDict = unsafeBitCast(rawDictPtr, to: CFDictionary.self)
         guard let rawStatusPtr = CFDictionaryGetValue(cfDict, Self.cfStatusKey) else { return }
+        let statusRef = Unmanaged<CFTypeRef>.fromOpaque(rawStatusPtr).takeUnretainedValue()
+        guard CFGetTypeID(statusRef) == CFNumberGetTypeID() else { return }
         let statusNum = unsafeBitCast(rawStatusPtr, to: CFNumber.self)
         var rawStatus: Int = -1
         guard CFNumberGetValue(statusNum, .longType, &rawStatus),
@@ -375,12 +380,15 @@ public final class PaneCapture: NSObject, SCStreamOutput, SCStreamDelegate, Pane
         let arrivalSec = CACurrentMediaTime()
         var frameSec = arrivalSec
         if let rawTimePtr = CFDictionaryGetValue(cfDict, Self.cfDisplayTimeKey) {
-            let timeNum = unsafeBitCast(rawTimePtr, to: CFNumber.self)
-            var displayTicks: Int64 = 0
-            if CFNumberGetValue(timeNum, .sInt64Type, &displayTicks), displayTicks > 0 {
-                let displaySec = Self.machTicksToSeconds(UInt64(displayTicks))
-                if displaySec > 0 && displaySec <= arrivalSec && (arrivalSec - displaySec) < 1.0 {
-                    frameSec = displaySec
+            let timeRef = Unmanaged<CFTypeRef>.fromOpaque(rawTimePtr).takeUnretainedValue()
+            if CFGetTypeID(timeRef) == CFNumberGetTypeID() {
+                let timeNum = unsafeBitCast(rawTimePtr, to: CFNumber.self)
+                var displayTicks: Int64 = 0
+                if CFNumberGetValue(timeNum, .sInt64Type, &displayTicks), displayTicks > 0 {
+                    let displaySec = Self.machTicksToSeconds(UInt64(displayTicks))
+                    if displaySec > 0 && displaySec <= arrivalSec && (arrivalSec - displaySec) < 1.0 {
+                        frameSec = displaySec
+                    }
                 }
             }
         }

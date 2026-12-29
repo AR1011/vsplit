@@ -161,6 +161,7 @@ public final class CursorGuard {
     /// Checks whether the pointer is on the parked physical display and warps it back if needed.
     public func rescueIfOnPhysical(initialActivation: Bool = false) {
         guard enabled, physicalID != 0, !virtualIDs.isEmpty else { return }
+        if !initialActivation && isEmergencyBypassHeld { return }
         refreshBounds()
         let pos = currentCGMouseLocation()
         guard isInsidePhysical(pos) else {
@@ -175,25 +176,30 @@ public final class CursorGuard {
             lastValidPoint: initialActivation ? nil : lastValidCGPoint
         )
         if let target {
-            warp(to: target)
+            _ = warp(to: target, notify: true)
         }
     }
 
+    private var isEmergencyBypassHeld: Bool {
+        NSEvent.modifierFlags.intersection([.control, .option, .shift]) == [.control, .option, .shift]
+    }
+
     /// Checks an already-sampled Cocoa pointer location against the parked physical display.
-    /// Returns the warped CoreGraphics coordinate if a warp occurred, or `nil` otherwise.
+    /// Returns the warped CoreGraphics coordinate if a warp occurred (or the last valid clamped coordinate during
+    /// the 5 ms post-warp cooldown so the overlay cursor never blinks invisible), or `nil` otherwise.
     @discardableResult
-    public func checkPointer(cocoaLocation: NSPoint) -> CGPoint? {
+    public func checkPointer(cocoaLocation: NSPoint, notifyOnWarp: Bool = false) -> CGPoint? {
         guard enabled, physicalID != 0, !cachedVirtualBounds.isEmpty else { return nil }
 
         let h = cachedPrimaryHeight > 0 ? cachedPrimaryHeight : CGDisplayBounds(CGMainDisplayID()).height
         let pos = CGPoint(x: cocoaLocation.x, y: h - cocoaLocation.y)
         if isInsidePhysical(pos) {
-            // Hold Ctrl+Opt+Shift as an emergency bypass if a user ever wants to reach the parked monitor.
             // Checked only when actually inside the parked display so normal mouse moves do 0 AppKit calls.
-            let mods = NSEvent.modifierFlags.intersection([.control, .option, .shift])
-            if mods == [.control, .option, .shift] { return nil }
+            if isEmergencyBypassHeld { return nil }
             let now = nowNs()
-            guard now &- lastWarpNs > 5_000_000 else { return nil }
+            if now &- lastWarpNs <= 5_000_000 {
+                return lastValidCGPoint
+            }
             if let target = CursorMapper.redirectPoint(
                 cursorInPhysical: pos,
                 physicalBounds: cachedPhysicalBounds,
@@ -201,8 +207,9 @@ public final class CursorGuard {
                 otherValidBounds: cachedOtherValidBounds,
                 lastValidPoint: lastValidCGPoint
             ) {
-                warp(to: target)
-                return target
+                if warp(to: target, notify: notifyOnWarp) {
+                    return target
+                }
             }
         } else {
             lastValidCGPoint = pos
@@ -211,22 +218,29 @@ public final class CursorGuard {
     }
 
     private func checkPointer() {
-        checkPointer(cocoaLocation: NSEvent.mouseLocation)
+        checkPointer(cocoaLocation: NSEvent.mouseLocation, notifyOnWarp: true)
     }
 
     private func isInsidePhysical(_ p: CGPoint) -> Bool {
         let b = cachedPhysicalBounds
         guard b.width > 0, b.height > 0 else { return false }
-        return p.x >= b.minX && p.x <= b.maxX && p.y >= b.minY && p.y <= b.maxY
+        // Never treat a shared corner/edge pixel belonging to a valid virtual or built-in display as parked.
+        if cachedVirtualBounds.contains(where: { $0.contains(p) }) { return false }
+        if cachedOtherValidBounds.contains(where: { $0.contains(p) }) { return false }
+        return p.x >= b.minX && p.x < b.maxX && p.y >= b.minY && p.y < b.maxY
     }
 
-    private func warp(to point: CGPoint) {
+    @discardableResult
+    private func warp(to point: CGPoint, notify: Bool) -> Bool {
+        guard CGWarpMouseCursorPosition(point) == .success else { return false }
         lastWarpNs = nowNs()
         lastValidCGPoint = point
-        CGWarpMouseCursorPosition(point)
         // Re-associate immediately so macOS doesn't apply its default ~250ms post-warp local event suppression delay.
         CGAssociateMouseAndMouseCursorPosition(1)
-        onWarp?(point)
+        if notify {
+            onWarp?(point)
+        }
+        return true
     }
 
     /// Converts NSEvent.mouseLocation (zero-allocation Cocoa bottom-left) into CoreGraphics top-left coordinates.

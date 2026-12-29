@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import IOKit
+import os.lock
 
 /// Snapshot of lightweight, non-privileged system & process performance telemetry
 /// sampled via IOKit (`IOAccelerator`), `mach` (`task_info`), `getrusage`, `sysctl`, and `ProcessInfo`.
@@ -39,7 +40,8 @@ public struct SystemMetricsSnapshot: Equatable, Sendable {
 
 /// Stateful sampler that computes accurate per-interval VSplit CPU % alongside live Apple Silicon GPU %,
 /// physical memory footprint, swap usage, thermal state, and Low Power Mode.
-public final class SystemMetricsSampler {
+public final class SystemMetricsSampler: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock()
     private var lastWallSec: Double = 0
     private var lastCPUSec: Double = 0
 
@@ -63,16 +65,19 @@ public final class SystemMetricsSampler {
     public func sample() -> SystemMetricsSnapshot {
         let nowWall = Double(nowNs()) / 1_000_000_000.0
         let nowCPU = Self.currentProcessCPUSec()
-        let cpuPct: Double
-        if lastWallSec > 0 && nowWall > lastWallSec {
-            let dt = nowWall - lastWallSec
-            let dCPU = max(0, nowCPU - lastCPUSec)
-            cpuPct = min(1000.0, (dCPU / dt) * 100.0)
-        } else {
-            cpuPct = 0
+        let cpuPct: Double = lock.withLock {
+            let pct: Double
+            if lastWallSec > 0 && nowWall > lastWallSec {
+                let dt = nowWall - lastWallSec
+                let dCPU = max(0, nowCPU - lastCPUSec)
+                pct = min(1000.0, (dCPU / dt) * 100.0)
+            } else {
+                pct = 0
+            }
+            lastWallSec = nowWall
+            lastCPUSec = nowCPU
+            return pct
         }
-        lastWallSec = nowWall
-        lastCPUSec = nowCPU
 
         let gpu = Self.readGPUUtilization()
         let footprintMB = Self.currentFootprintMB()

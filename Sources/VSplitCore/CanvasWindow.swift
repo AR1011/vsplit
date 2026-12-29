@@ -32,6 +32,11 @@ public final class CanvasWindow: NSPanel, CanvasWindowControlling {
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         canHide = false
+        // Match the physical monitor's native color space so WindowServer skips mismatched-window color matching.
+        let cgCS = CGDisplayCopyColorSpace(physicalDisplayID)
+        if let nsCS = NSColorSpace(cgColorSpace: cgCS) {
+            colorSpace = nsCS
+        }
         // Click-through & no window animations so Mission Control / Dock gestures and Space switches never
         // hit-test or animate the physical canvas overlay.
         ignoresMouseEvents = true
@@ -107,6 +112,11 @@ public final class CanvasWindow: NSPanel, CanvasWindowControlling {
         if frame != targetFrame && targetFrame.width > 0 && targetFrame.height > 0 {
             setFrame(targetFrame, display: true)
             Log.info("canvas: synced window frame to (\(Int(targetFrame.minX)),\(Int(targetFrame.minY))) \(Int(targetFrame.width))x\(Int(targetFrame.height))pt scale=\(scale) mode=\(mode?.pixelWidth ?? 0)x\(mode?.pixelHeight ?? 0)px")
+        }
+        // Keep window colorSpace synchronized if display ICC profile / HDR state changed at runtime.
+        let liveCGCS = CGDisplayCopyColorSpace(physicalDisplayID)
+        if let nsCS = NSColorSpace(cgColorSpace: liveCGCS), nsCS.cgColorSpace != colorSpace?.cgColorSpace {
+            colorSpace = nsCS
         }
         canvasView.updateScale(scale)
         orderFrontRegardless()

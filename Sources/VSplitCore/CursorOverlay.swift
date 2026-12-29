@@ -87,13 +87,15 @@ private enum CursorSeedBridge {
     typealias SeedFn = @convention(c) () -> Int32
     typealias VisibleFn = @convention(c) () -> Int32
 
+    private static let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+
     static let currentSeed: SeedFn? = {
-        guard let sym = dlsym(dlopen(nil, RTLD_LAZY), "CGSCurrentCursorSeed") else { return nil }
+        guard let sym = dlsym(rtldDefault, "CGSCurrentCursorSeed") else { return nil }
         return unsafeBitCast(sym, to: SeedFn.self)
     }()
 
     static let cursorIsVisible: VisibleFn? = {
-        guard let sym = dlsym(dlopen(nil, RTLD_LAZY), "CGCursorIsVisible") else { return nil }
+        guard let sym = dlsym(rtldDefault, "CGCursorIsVisible") else { return nil }
         return unsafeBitCast(sym, to: VisibleFn.self)
     }()
 
@@ -111,6 +113,8 @@ public final class CursorOverlayTracker {
     public var onPositionChange: ((CursorCanvasProjector.ProjectedCursor) -> Void)?
     /// Fired when the pointer moves onto a different virtual display pane index (for adaptive unfocused-pane pacing).
     public var onActivePaneChange: ((Int) -> Void)?
+    /// Fired when a left-mouse drag begins or ends (promotes all panes to native refresh rate during cross-seam drags).
+    public var onDragStateChange: ((Bool) -> Void)?
     /// Optional unified pointer-guard hook invoked once per sampled Cocoa pointer location BEFORE projection.
     /// Return a warped CoreGraphics point if the guard redirected the pointer off the parked physical display.
     public var onPointerSample: ((NSPoint) -> CGPoint?)?
@@ -133,11 +137,13 @@ public final class CursorOverlayTracker {
         case stopped
         case active
         case idleVisible
+        case idleDormant
     }
     private var pollMode: PollMode = .stopped
     private var pollTickCount: UInt64 = 0
     private var lastProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
     private var lastActivePaneIndex: Int = -1
+    private var isDragging = false
 
     private var shapeTimer: Timer?
     private var globalMonitor: Any?
@@ -173,8 +179,9 @@ public final class CursorOverlayTracker {
         self.lastSeedCheckSec = 0
         self.pollMode = .stopped
         self.pollTickCount = 0
-        refreshBounds()
-        pollCursorShape(force: true)
+        cachedVirtualBounds = virtualIDs.map { CGDisplayBounds($0) }
+        cachedPrimaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        pollCursorShape(force: true, emitPosition: false)
         emitCurrentPosition(force: true)
 
         installPollTimer(mode: .active)
@@ -183,11 +190,11 @@ public final class CursorOverlayTracker {
             .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
             .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp
         ]
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
-            self?.handleLiveMouseEvent()
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.handleLiveMouseEvent(type: event.type)
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            self?.handleLiveMouseEvent()
+            self?.handleLiveMouseEvent(type: event.type)
             return event
         }
     }
@@ -200,14 +207,40 @@ public final class CursorOverlayTracker {
 
         switch mode {
         case .stopped:
-            // 0 Hz wakeups when cursor is hidden or outside virtual displays.
+            // Strictly reserved for stop() / inactive session teardown.
             return
+        case .idleDormant:
+            // Ultra-lightweight 1 Hz coalesced watchdog while cursor is hidden or outside the split so
+            // Universal Control entry, programmatic warps, and keyboard unhide from fullscreen video never
+            // leave the cursor or CursorGuard asleep indefinitely.
+            let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                let loc = NSEvent.mouseLocation
+                if abs(loc.x - self.lastMouseCocoa.x) > 0.1 || abs(loc.y - self.lastMouseCocoa.y) > 0.1 {
+                    self.lastMovementSec = CACurrentMediaTime()
+                    self.pollCursorShape(force: false, emitPosition: false)
+                    self.installPollTimer(mode: .active)
+                    self.emitCurrentPosition(force: false, explicitCocoa: loc)
+                    return
+                }
+                self.pollCursorShape(force: false, emitPosition: true)
+                if self.lastSystemVisible && self.lastProjected.visible {
+                    self.installPollTimer(mode: .idleVisible)
+                }
+            }
+            t.tolerance = 0.25
+            RunLoop.main.add(t, forMode: .common)
+            shapeTimer = t
         case .idleVisible:
             // Lightweight 2 Hz check while cursor rests visible over a virtual display so hiding the cursor
             // during typing / fullscreen video, stationary hover-shape updates, and programmatic/Universal Control
-            // pointer warps are never missed, dropping to 0 Hz as soon as the cursor hides or leaves the split.
+            // pointer warps are never missed, stepping down to 1 Hz dormant once hidden or outside the split.
             let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
                 guard let self else { return }
+                if self.isDragging && (NSEvent.pressedMouseButtons & 1) == 0 {
+                    self.isDragging = false
+                    self.onDragStateChange?(false)
+                }
                 let loc = NSEvent.mouseLocation
                 if abs(loc.x - self.lastMouseCocoa.x) > 0.1 || abs(loc.y - self.lastMouseCocoa.y) > 0.1 {
                     self.lastMovementSec = CACurrentMediaTime()
@@ -215,11 +248,12 @@ public final class CursorOverlayTracker {
                     self.emitCurrentPosition(force: false, explicitCocoa: loc)
                     return
                 }
-                self.pollCursorShape(force: false)
+                self.pollCursorShape(force: false, emitPosition: true)
                 if !self.lastSystemVisible || !self.lastProjected.visible {
-                    self.installPollTimer(mode: .stopped)
+                    self.installPollTimer(mode: .idleDormant)
                 }
             }
+            t.tolerance = 0.1
             RunLoop.main.add(t, forMode: .common)
             shapeTimer = t
         case .active:
@@ -232,18 +266,26 @@ public final class CursorOverlayTracker {
                 self.pollTickCount &+= 1
                 let now = CACurrentMediaTime()
                 if (now - self.lastLiveEventSec) >= 0.045 {
+                    if self.isDragging && (NSEvent.pressedMouseButtons & 1) == 0 {
+                        self.isDragging = false
+                        self.onDragStateChange?(false)
+                    }
                     let loc = NSEvent.mouseLocation
                     let moved = abs(loc.x - self.lastMouseCocoa.x) > 0.1 || abs(loc.y - self.lastMouseCocoa.y) > 0.1
                     if moved {
                         self.lastMovementSec = now
                         self.emitCurrentPosition(force: false, explicitCocoa: loc)
                     } else if (now - self.lastMovementSec) > 0.6 {
-                        self.installPollTimer(mode: (self.lastSystemVisible && self.lastProjected.visible) ? .idleVisible : .stopped)
+                        if self.isDragging && (NSEvent.pressedMouseButtons & 1) == 0 {
+                            self.isDragging = false
+                            self.onDragStateChange?(false)
+                        }
+                        self.installPollTimer(mode: (self.lastSystemVisible && self.lastProjected.visible) ? .idleVisible : .idleDormant)
                         return
                     }
                 }
                 if self.pollTickCount % shapeStride == 0 {
-                    self.pollCursorShape(force: false)
+                    self.pollCursorShape(force: false, emitPosition: true)
                 }
             }
             RunLoop.main.add(t, forMode: .common)
@@ -251,24 +293,36 @@ public final class CursorOverlayTracker {
         }
     }
 
-    private func handleLiveMouseEvent() {
+    private func handleLiveMouseEvent(type: NSEvent.EventType) {
         let now = CACurrentMediaTime()
         lastMovementSec = now
         lastLiveEventSec = now
         if pollMode != .active {
             installPollTimer(mode: .active)
         }
-        // Moving the mouse unhides the system cursor after typing — immediately re-sync visibility if hidden.
-        if !lastSystemVisible {
-            pollCursorShape(force: false)
-        } else if CursorSeedBridge.currentSeed != nil && (now - lastSeedCheckSec) >= (1.0 / 60.0) {
-            // Instant cursor shape transitions (arrow -> I-beam -> hand -> resize) with a single shared-memory read.
+        // Check visibility / shape at up to 60 Hz (0 ms on first move after typing since lastSeedCheckSec is stale,
+        // while capping pointer-lock game polling at 60 Hz).
+        if (now - lastSeedCheckSec) >= (1.0 / 60.0) {
             lastSeedCheckSec = now
-            if let seedFn = CursorSeedBridge.currentSeed, seedFn() != lastCursorSeed {
-                pollCursorShape(force: false)
+            if !lastSystemVisible {
+                pollCursorShape(force: false, emitPosition: false)
+            } else if let seedFn = CursorSeedBridge.currentSeed, seedFn() != lastCursorSeed {
+                pollCursorShape(force: false, emitPosition: false)
             }
         }
         emitCurrentPosition(force: false)
+        if type == .leftMouseDragged {
+            // Only promote adaptive panes for drags involving the virtual split (ignore drags on unrelated screens).
+            if !isDragging && lastProjected.visible {
+                isDragging = true
+                onDragStateChange?(true)
+            }
+        } else if type == .leftMouseUp || type == .mouseMoved {
+            if isDragging {
+                isDragging = false
+                onDragStateChange?(false)
+            }
+        }
     }
 
     public func stop() {
@@ -287,6 +341,8 @@ public final class CursorOverlayTracker {
         lastShapeHash = nil
         lastProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
         lastActivePaneIndex = -1
+        // Reset drag flag silently on teardown without firing synthetic drag-end callbacks into a stopping session.
+        isDragging = false
     }
 
     /// Re-engages active 60 Hz fallback polling (e.g., on Mission Control entry where NSEvent monitors may pause).
@@ -299,47 +355,74 @@ public final class CursorOverlayTracker {
     }
 
     public func refreshBounds() {
+        guard !virtualIDs.isEmpty else { return }
         cachedVirtualBounds = virtualIDs.map { CGDisplayBounds($0) }
         cachedPrimaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        pollCursorShape(force: false, emitPosition: false)
         emitCurrentPosition(force: true)
+        if pollMode != .active {
+            installPollTimer(mode: (lastSystemVisible && lastProjected.visible) ? .idleVisible : .idleDormant)
+        }
     }
 
     /// Re-projects immediately after a programmatic `CGWarpMouseCursorPosition` (which does not emit NSEvent.mouseMoved).
     public func refreshPosition(explicitCGPoint: CGPoint? = nil) {
+        guard !virtualIDs.isEmpty else { return }
+        pollCursorShape(force: false, emitPosition: false)
         if let pt = explicitCGPoint {
+            let h = cachedPrimaryHeight > 0 ? cachedPrimaryHeight : CGDisplayBounds(CGMainDisplayID()).height
+            lastMouseCocoa = NSPoint(x: pt.x, y: h - pt.y)
             emitProjected(cgPoint: pt, force: true)
         } else {
             emitCurrentPosition(force: true)
         }
+        if pollMode != .active {
+            installPollTimer(mode: (lastSystemVisible && lastProjected.visible) ? .idleVisible : .idleDormant)
+        }
     }
 
-    private func pollCursorShape(force: Bool) {
+    private func pollCursorShape(force: Bool, emitPosition: Bool = true) {
         // Respect macOS cursor hiding (typing in text fields, fullscreen video playback, games).
         let sysVisible = CursorSeedBridge.isVisible
-        if sysVisible != lastSystemVisible {
-            lastSystemVisible = sysVisible
-            emitCurrentPosition(force: true)
+        let visibilityChanged = (sysVisible != lastSystemVisible)
+        lastSystemVisible = sysVisible
+        guard sysVisible else {
+            if visibilityChanged && emitPosition {
+                emitCurrentPosition(force: true)
+            }
+            return
         }
-        guard sysVisible else { return }
 
         // Fast zero-allocation path: skip NSCursor.currentSystem completely when the kernel cursor seed is unchanged.
+        var pendingSeed: Int32?
         if let seedFn = CursorSeedBridge.currentSeed {
             let seed = seedFn()
-            if !force && seed == lastCursorSeed { return }
-            lastCursorSeed = seed
+            if !force && seed == lastCursorSeed {
+                if visibilityChanged && emitPosition {
+                    emitCurrentPosition(force: true)
+                }
+                return
+            }
+            pendingSeed = seed
         }
 
         let cursor = NSCursor.currentSystem ?? NSCursor.arrow
         let img = cursor.image
         let hot = cursor.hotSpot
         let sizePt = img.size
-        guard sizePt.width > 0, sizePt.height > 0 else { return }
+        guard sizePt.width > 0, sizePt.height > 0 else {
+            if visibilityChanged && emitPosition {
+                emitCurrentPosition(force: true)
+            }
+            return
+        }
 
         // Pick the highest-resolution bitmap rep for crisp Retina cursor rendering; fall back to 2x CTM rasterization
         // for PDF/vector cursor representations so they never look blurry.
         let reps = img.representations.compactMap { $0 as? NSBitmapImageRep }
         let bestRep = reps.max(by: { $0.pixelsWide < $1.pixelsWide })
 
+        var pendingHash: Int?
         if CursorSeedBridge.currentSeed == nil {
             var hasher = Hasher()
             if let rep = bestRep, let data = rep.bitmapData {
@@ -353,8 +436,13 @@ public final class CursorOverlayTracker {
             hasher.combine(Int((sizePt.width * 10).rounded()))
             hasher.combine(Int((sizePt.height * 10).rounded()))
             let h = hasher.finalize()
-            if !force && h == lastShapeHash { return }
-            lastShapeHash = h
+            if !force && h == lastShapeHash {
+                if visibilityChanged && emitPosition {
+                    emitCurrentPosition(force: true)
+                }
+                return
+            }
+            pendingHash = h
         }
 
         let cgImage: CGImage?
@@ -365,23 +453,34 @@ public final class CursorOverlayTracker {
             let hints: [NSImageRep.HintKey: Any] = [.ctm: AffineTransform(scale: 2.0)]
             cgImage = img.cgImage(forProposedRect: &rect, context: nil, hints: hints)
         }
-        guard let cgImage else { return }
+        guard let cgImage else {
+            if visibilityChanged && emitPosition {
+                emitCurrentPosition(force: true)
+            }
+            return
+        }
 
+        // Commit seed/hash strictly AFTER successful bitmap extraction so transient failures retry cleanly.
+        if let pendingSeed { lastCursorSeed = pendingSeed }
+        if let pendingHash { lastShapeHash = pendingHash }
         currentSizePt = sizePt
         currentHotSpotPt = hot
         onShapeChange?(CursorShapeSnapshot(cgImage: cgImage, sizePt: sizePt, hotSpotPt: hot))
-        emitCurrentPosition(force: true)
+        if emitPosition {
+            emitCurrentPosition(force: true)
+        }
     }
 
     private func emitCurrentPosition(force: Bool, explicitCocoa: NSPoint? = nil) {
         guard !cachedVirtualBounds.isEmpty else { return }
         let cocoa = explicitCocoa ?? NSEvent.mouseLocation
         lastMouseCocoa = cocoa
+        let h = cachedPrimaryHeight > 0 ? cachedPrimaryHeight : CGDisplayBounds(CGMainDisplayID()).height
         if let warped = onPointerSample?(cocoa) {
+            lastMouseCocoa = NSPoint(x: warped.x, y: h - warped.y)
             emitProjected(cgPoint: warped, force: true)
             return
         }
-        let h = cachedPrimaryHeight > 0 ? cachedPrimaryHeight : CGDisplayBounds(CGMainDisplayID()).height
         let cgPoint = CGPoint(x: cocoa.x, y: h - cocoa.y)
         emitProjected(cgPoint: cgPoint, force: force)
     }

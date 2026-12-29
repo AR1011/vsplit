@@ -3,6 +3,7 @@ import Combine
 import CoreGraphics
 import Foundation
 import IOKit.pwr_mgt
+import os.lock
 
 /// Metadata for an active split session.
 public struct ActiveSplitInfo: Equatable, Sendable {
@@ -155,12 +156,25 @@ public final class SplitManager: ObservableObject {
     private var activeMonitorTimer: Timer?
     private var missionControlKeyMonitor: Any?
     private var activePaneIndex: Int = 0
+    private var paneFocusToken: UInt64 = 0
     private var paneFocusWork: DispatchWorkItem?
     private let auditQueue = DispatchQueue(label: "dev.vsplit.audit", qos: .utility)
     private var auditInFlight = false
     private var missionControlHoldUntil: Date = .distantPast
     private var auditFastUntil: Date = .distantPast
     private var lastAuditTickAt: Date = .distantPast
+    private var lastAppRescuePID: pid_t = 0
+    private var lastAppRescueAt: Date = .distantPast
+    private var trailingAppRescueWork: DispatchWorkItem?
+    private var pointerDragging = false
+    private var dragGraceToken: UInt64 = 0
+    private var dragGraceWork: DispatchWorkItem?
+    private var captureRecoveryToken: UInt64 = 0
+    /// Per-pane monotonic generation token checked in `cap.onFrame` so a stopping stream can never overwrite
+    /// frames belonging to its surgical replacement.
+    private let livePaneTokens = OSAllocatedUnfairLock(initialState: [UInt64]())
+    private var nextPaneToken: UInt64 = 0
+    private static let captureQueueDepth = 5
     private var lastMissionControlActive = false
     private var lastStallRecoveryAt: Date = .distantPast
     private let metricsSampler = SystemMetricsSampler()
@@ -212,10 +226,13 @@ public final class SplitManager: ObservableObject {
             self?.cursorOverlay.refreshPosition(explicitCGPoint: warpedPoint)
         }
         self.cursorOverlay.onPointerSample = { [weak self] cocoa in
-            self?.cursorGuard.checkPointer(cocoaLocation: cocoa)
+            self?.cursorGuard.checkPointer(cocoaLocation: cocoa, notifyOnWarp: false)
         }
         self.cursorOverlay.onActivePaneChange = { [weak self] newPane in
             self?.handleActivePaneChanged(newPane)
+        }
+        self.cursorOverlay.onDragStateChange = { [weak self] dragging in
+            self?.handlePointerDragStateChanged(dragging)
         }
         refreshDisplays()
         if environment.registerSystemObservers {
@@ -681,10 +698,12 @@ public final class SplitManager: ObservableObject {
             // Rebuilding virtual displays ensures native pixel cap, refresh cap, and wide-gamut Display P3 primaries update cleanly.
             activate(display: info.physical, layout: info.layout, saveProfile: false, force: true)
         } else if (old.useDirectSurfaceCompositor != config.useDirectSurfaceCompositor
-            || old.displaySyncEnabled != config.displaySyncEnabled
             || old.lowLatencyCursor != config.lowLatencyCursor
-            || old.decoupledCursorLayer != config.decoupledCursorLayer
-            || old.directColorScanout != config.directColorScanout),
+            || (!config.useDirectSurfaceCompositor && (
+                old.displaySyncEnabled != config.displaySyncEnabled
+                || old.decoupledCursorLayer != config.decoupledCursorLayer
+                || old.directColorScanout != config.directColorScanout
+            ))),
            case .active(let info) = state, !isSystemPaused {
             // Rebuilding the compositor gives CanvasWindow a clean switch between Direct IOSurface CALayer,
             // CAMetalDisplayLink, and immediate Metal present.
@@ -900,13 +919,7 @@ public final class SplitManager: ObservableObject {
             persistConfigIfNeeded()
         }
 
-        if env.enableCursorTrackers {
-            cursorGuard.start(
-                physicalID: display.displayID,
-                virtualIDs: info.virtualDisplayIDs,
-                externalDriver: config.lowLatencyCursor
-            )
-        }
+        // CursorGuard & CursorOverlay are already started inside startCaptureAndCanvas().
         startActiveMonitorTimer(gen: gen)
 
         if config.gatherWindowsOnActivate && env.hasAccessibility() && env.registerSystemObservers {
@@ -1084,6 +1097,15 @@ public final class SplitManager: ObservableObject {
         firstFrameWatchdog = watchdog
         DispatchQueue.main.asyncAfter(deadline: .now() + env.timing.firstFrameWatchdogTimeout, execute: watchdog)
 
+        // Start CursorGuard BEFORE CursorOverlay so the external driver's initial projection already has live bounds.
+        if env.enableCursorTrackers {
+            cursorGuard.start(
+                physicalID: display.displayID,
+                virtualIDs: info.virtualDisplayIDs,
+                externalDriver: config.lowLatencyCursor
+            )
+        }
+
         // Start unified low-latency cursor tracker when enabled (captures run with showsCursor = false).
         if env.enableCursorTrackers && config.lowLatencyCursor {
             let canvasSize = CGSize(width: canvasW, height: canvasH)
@@ -1120,7 +1142,8 @@ public final class SplitManager: ObservableObject {
 
         var streams: [any PaneCaptureControlling] = []
         let captureColorSpace: CFString? = canonicalName
-        let captureQueueDepth = 5
+        let captureQueueDepth = Self.captureQueueDepth
+        livePaneTokens.withLock { $0 = Array(repeating: 0, count: virtuals.count) }
         activePaneIndex = env.enableCursorTrackers ? preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs) : 0
         for vd in virtuals {
             let cap = makePaneCapture(
@@ -1157,7 +1180,21 @@ public final class SplitManager: ObservableObject {
             queueDepth,
             initialThrottledFPS
         )
+        nextPaneToken &+= 1
+        let myPaneToken = nextPaneToken
+        let pIdx = vd.spec.index
+        livePaneTokens.withLock { tokens in
+            if pIdx >= tokens.count {
+                tokens.append(contentsOf: Array(repeating: 0, count: pIdx - tokens.count + 1))
+            }
+            tokens[pIdx] = myPaneToken
+        }
+        let tokenLock = livePaneTokens
         cap.onFrame = { [weak comp] index, pb, capturedSec in
+            let isCurrent = tokenLock.withLock { tokens in
+                index >= 0 && index < tokens.count && tokens[index] == myPaneToken
+            }
+            guard isCurrent else { return }
             comp?.submitFrame(paneIndex: index, pixelBuffer: pb, capturedSec: capturedSec)
         }
         // One-shot callback per PaneCapture instance: zero steady-state main-thread traffic.
@@ -1255,7 +1292,8 @@ public final class SplitManager: ObservableObject {
         guard generation == gen, pipelineToken == pipeTok, let comp = compositor else { return }
         let vds = virtualDisplays.handles
         guard !vds.isEmpty else { return }
-        // Cancel any pending surgical recovery so an obsolete work item cannot stop freshly replaced streams.
+        // Cancel any pending surgical recovery and bump its token so an obsolete task cannot stop fresh streams.
+        captureRecoveryToken &+= 1
         captureRecoveryWork?.cancel()
         captureRecoveryWork = nil
         pendingStoppedPanes.removeAll()
@@ -1266,7 +1304,7 @@ public final class SplitManager: ObservableObject {
             ? CGColorSpace.displayP3
             : CGColorSpace.sRGB
         let captureColorSpace: CFString? = canonicalName
-        let captureQueueDepth = 5
+        let captureQueueDepth = Self.captureQueueDepth
         for cap in captures { cap.stop() }
         var fresh: [any PaneCaptureControlling] = []
         for vd in vds {
@@ -1299,12 +1337,17 @@ public final class SplitManager: ObservableObject {
     private func stopCaptureAndCanvas() {
         updateCompositorActivityToken(active: false)
         pipelineToken &+= 1
+        paneFocusToken &+= 1
+        dragGraceToken &+= 1
+        captureRecoveryToken &+= 1
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = nil
         captureRecoveryWork?.cancel()
         captureRecoveryWork = nil
-        paneFocusWork?.cancel()
-        paneFocusWork = nil
+        trailingAppRescueWork?.cancel()
+        trailingAppRescueWork = nil
+        lastAppRescuePID = 0
+        lastAppRescueAt = .distantPast
         stallCooldownWork?.cancel()
         stallCooldownWork = nil
         pendingStoppedPanes.removeAll()
@@ -1319,8 +1362,15 @@ public final class SplitManager: ObservableObject {
         missionControlHoldUntil = .distantPast
         auditFastUntil = .distantPast
         lastMissionControlActive = false
+        // Stop cursor trackers BEFORE clearing focus/drag timers so teardown never schedules zombie grace work.
         cursorGuard.stop()
         cursorOverlay.stop()
+        paneFocusWork?.cancel()
+        paneFocusWork = nil
+        dragGraceWork?.cancel()
+        dragGraceWork = nil
+        pointerDragging = false
+        livePaneTokens.withLock { $0.removeAll() }
         for cap in captures { cap.stop() }
         captures.removeAll()
         compositor?.stop()
@@ -1348,13 +1398,7 @@ public final class SplitManager: ObservableObject {
             state = .error("Failed to restart split rendering on \(info.physical.name). Physical display restored.")
             return false
         }
-        if env.enableCursorTrackers {
-            cursorGuard.start(
-                physicalID: info.physical.displayID,
-                virtualIDs: info.virtualDisplayIDs,
-                externalDriver: config.lowLatencyCursor
-            )
-        }
+        // CursorGuard & CursorOverlay are already started inside startCaptureAndCanvas().
         startActiveMonitorTimer(gen: gen)
         return true
     }
@@ -1364,10 +1408,46 @@ public final class SplitManager: ObservableObject {
         if lastMissionControlActive {
             return 60.0
         }
-        if config.adaptivePanePacing && paneIndex != activePaneIndex {
+        if config.adaptivePanePacing && !pointerDragging && paneIndex != activePaneIndex {
             return min(paneRefreshRate, max(15.0, unfocusedPaneCapHz))
         }
         return nil
+    }
+
+    private func handlePointerDragStateChanged(_ dragging: Bool) {
+        // Always cancel any pending drag-grace expiry BEFORE early returns so a stale grace timer can never
+        // clear a newer drag after Mission Control or config changes.
+        dragGraceToken &+= 1
+        dragGraceWork?.cancel()
+        dragGraceWork = nil
+
+        guard config.adaptivePanePacing, !isSystemPaused, !lastMissionControlActive, case .active = state else {
+            pointerDragging = dragging
+            return
+        }
+        if dragging {
+            guard !pointerDragging else { return }
+            pointerDragging = true
+            // Immediately promote all panes to native refresh rate so cross-seam window drags stay locked at 120+ Hz.
+            applyAdaptivePanePacing()
+        } else {
+            guard pointerDragging else { return }
+            // Brief 0.5s grace period after drop so window-snap animations finish at full native refresh rate.
+            let expectedToken = dragGraceToken
+            let expectedPipe = pipelineToken
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.dragGraceToken == expectedToken, self.pipelineToken == expectedPipe else { return }
+                    self.dragGraceWork = nil
+                    self.pointerDragging = false
+                    if !self.isSystemPaused && !self.lastMissionControlActive {
+                        self.applyAdaptivePanePacing()
+                    }
+                }
+            }
+            dragGraceWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+        }
     }
 
     private func refreshPaneTargetRefreshRates() {
@@ -1380,24 +1460,36 @@ public final class SplitManager: ObservableObject {
     }
 
     private func handleActivePaneChanged(_ newPane: Int) {
+        // Always cancel any in-flight demotion timer FIRST and update activePaneIndex immediately so rapid
+        // A -> B -> A seam sweeps within 300 ms can never leave the active pane A stuck throttled at 60 Hz.
+        paneFocusToken &+= 1
+        let hadPendingFocus = (paneFocusWork != nil)
+        paneFocusWork?.cancel()
+        paneFocusWork = nil
+
+        let changed = (newPane != activePaneIndex)
+        activePaneIndex = newPane
+
         guard config.adaptivePanePacing, !isSystemPaused, !lastMissionControlActive, case .active = state else {
-            activePaneIndex = newPane
             return
         }
-        guard newPane != activePaneIndex else { return }
-        paneFocusWork?.cancel()
-        // Immediately promote the newly entered pane to native refresh rate (0 ms lag), while waiting 300 ms
-        // before capping the previous pane so quick mouse sweeps never thrash SCStream.updateConfiguration.
+        guard changed || hadPendingFocus else { return }
+
+        // Immediately promote the newly entered pane to native refresh rate (0 ms lag), while delaying background
+        // pane demotion by 300 ms so quick mouse sweeps never thrash SCStream.updateConfiguration.
         if newPane >= 0 && newPane < captures.count && captures[newPane].refreshRate > 61.0 {
             captures[newPane].setThrottledFPS(nil)
             if newPane < paneTargetRefreshRates.count {
                 paneTargetRefreshRates[newPane] = captures[newPane].refreshRate
             }
         }
+        let expectedToken = paneFocusToken
+        let expectedPipe = pipelineToken
         let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, !self.isSystemPaused, !self.lastMissionControlActive else { return }
-                self.activePaneIndex = newPane
+            MainActor.assumeIsolated {
+                guard let self, self.paneFocusToken == expectedToken, self.pipelineToken == expectedPipe,
+                      !self.isSystemPaused, !self.lastMissionControlActive else { return }
+                self.paneFocusWork = nil
                 self.applyAdaptivePanePacing()
             }
         }
@@ -1512,29 +1604,43 @@ public final class SplitManager: ObservableObject {
         }
         lastPerfHeartbeatAt = now
 
-        let sys = metricsSampler.sample()
+        // Offload IOKit GPU sampling and file I/O off @MainActor so perf telemetry never stalls live cursor updates.
+        let sampler = metricsSampler
+        let backendRaw = s.backend.rawValue
+        let compFPS = s.compositeFPS
         let paneStr = s.paneFPS.map { String(Int($0.rounded())) }.joined(separator: ",")
         let targetStr = paneTargetRefreshRates.map { String(Int($0.rounded())) }.joined(separator: ",")
-        let msg = String(
-            format: "backend=%@ comp=%.1ffps panes=[%@] targetHz=[%@] lat=%.1f/%.1f/%.1fms commitMax=%.1fms coalesced=%d drop=%d cur=%.0f/s mc=%@ %@",
-            s.backend.rawValue,
-            s.compositeFPS,
-            paneStr,
-            targetStr,
-            s.medianLatencyMs,
-            s.p95LatencyMs,
-            s.maxLatencyMs,
-            s.maxCommitMs,
-            s.coalescedFrames,
-            s.droppedFrames,
-            s.cursorCommitsPerSec,
-            lastMissionControlActive ? "true" : "false",
-            sys.compactLogSummary
-        )
-        if shouldLogSpike {
-            Log.warn("perf-spike: \(msg)")
-        } else {
-            Log.info("perf: \(msg)")
+        let med = s.medianLatencyMs
+        let p95 = s.p95LatencyMs
+        let maxLat = s.maxLatencyMs
+        let maxCommit = s.maxCommitMs
+        let coalesced = s.coalescedFrames
+        let dropped = s.droppedFrames
+        let curRate = s.cursorCommitsPerSec
+        let mcFlag = lastMissionControlActive
+        auditQueue.async {
+            let sys = sampler.sample()
+            let msg = String(
+                format: "backend=%@ comp=%.1ffps panes=[%@] targetHz=[%@] lat=%.1f/%.1f/%.1fms commitMax=%.1fms coalesced=%d drop=%d cur=%.0f/s mc=%@ %@",
+                backendRaw,
+                compFPS,
+                paneStr,
+                targetStr,
+                med,
+                p95,
+                maxLat,
+                maxCommit,
+                coalesced,
+                dropped,
+                curRate,
+                mcFlag ? "true" : "false",
+                sys.compactLogSummary
+            )
+            if shouldLogSpike {
+                Log.warn("perf-spike: \(msg)")
+            } else {
+                Log.info("perf: \(msg)")
+            }
         }
     }
 
@@ -1544,6 +1650,12 @@ public final class SplitManager: ObservableObject {
         if active {
             let detailSuffix = detail.map { " \($0)" } ?? ""
             Log.info("mission control: active (\(trigger)\(detailSuffix)); pacing capture at 60 fps")
+            paneFocusToken &+= 1
+            paneFocusWork?.cancel()
+            paneFocusWork = nil
+            dragGraceToken &+= 1
+            dragGraceWork?.cancel()
+            dragGraceWork = nil
             WindowGather.cancelPendingMigrations()
             cursorOverlay.wakePolling()
             compositor?.setTransientVSync(true)
@@ -1552,6 +1664,9 @@ public final class SplitManager: ObservableObject {
             Log.info("mission control: ended; restoring native \(Int(info.physical.refreshRate.rounded())) Hz")
             scheduleAuditBurst(duration: 2.0)
             compositor?.setTransientVSync(false)
+            if env.enableCursorTrackers {
+                activePaneIndex = preferredPaneIndexUnderCursor(virtualIDs: info.virtualDisplayIDs)
+            }
             applyAdaptivePanePacing()
             canvasWindow?.syncToPhysicalScreen()
             cursorGuard.refreshBounds()
@@ -1564,18 +1679,19 @@ public final class SplitManager: ObservableObject {
     }
 
     private func runActiveMonitorTick(expectedGen: UInt64, expectedPipeTok: UInt64, force: Bool = false) {
-        guard generation == expectedGen, pipelineToken == expectedPipeTok,
-              !isSystemPaused, case .active(let info) = state else {
+        // Stale async callbacks from a prior pipeline MUST return immediately without touching the active timer.
+        guard generation == expectedGen, pipelineToken == expectedPipeTok else { return }
+        guard !isSystemPaused, case .active(let info) = state else {
             activeMonitorTimer?.invalidate()
             activeMonitorTimer = nil
             return
         }
         guard !auditInFlight else { return }
 
-        // Event-driven 0 Hz idle mode: once Mission Control has ended, no stranded windows remain, and the
-        // burst window expires, suspend the repeating timer completely (0 WindowServer lock IPC while idle).
+        // Event-driven 0 Hz idle mode: once Mission Control has ended and the burst window expires, suspend the
+        // fast 0.35s repeating timer completely (stranded-window badges refresh on app switch / terminate / gather).
         let now = Date()
-        let wantsActive = force || lastMissionControlActive || !strandedWindowApps.isEmpty || now < auditFastUntil
+        let wantsActive = force || lastMissionControlActive || now < auditFastUntil
         if !wantsActive {
             activeMonitorTimer?.invalidate()
             activeMonitorTimer = nil
@@ -1628,23 +1744,36 @@ public final class SplitManager: ObservableObject {
         }
     }
 
-    /// Returns the index of the virtual pane currently containing the mouse pointer (defaults to 0).
+    /// Returns the index of the virtual pane currently containing the mouse pointer (defaults to 0),
+    /// using the same two-pass inclusive bottom/right edge matching as `CursorCanvasProjector`.
     private func preferredPaneIndexUnderCursor(virtualIDs: [CGDirectDisplayID]) -> Int {
         guard !virtualIDs.isEmpty else { return 0 }
         let cocoa = NSEvent.mouseLocation
         let primaryH = CGDisplayBounds(CGMainDisplayID()).height
         let cg = CGPoint(x: cocoa.x, y: primaryH - cocoa.y)
-        for (idx, vid) in virtualIDs.enumerated() {
-            if CGDisplayBounds(vid).contains(cg) {
-                return idx
-            }
+        let bounds = virtualIDs.map { CGDisplayBounds($0) }
+        if let idx = bounds.firstIndex(where: { $0.width > 0 && $0.height > 0 && $0.contains(cg) }) {
+            return idx
+        }
+        if let idx = bounds.firstIndex(where: { b in
+            b.width > 0 && b.height > 0
+                && cg.x >= b.minX && cg.x <= b.maxX
+                && cg.y >= b.minY && cg.y <= b.maxY
+        }) {
+            return idx
         }
         return 0
     }
 
-    private func rescueActivatedOrLaunchedApp(pid: pid_t) {
+    private func rescueActivatedOrLaunchedApp(pid: pid_t, bypassDebounce: Bool = false) {
         guard !isSystemPaused, !lastMissionControlActive, case .active(let info) = state else { return }
         guard pid != ProcessInfo.processInfo.processIdentifier else { return }
+        let now = Date()
+        if !bypassDebounce && pid == lastAppRescuePID && now.timeIntervalSince(lastAppRescueAt) < 0.5 {
+            return
+        }
+        lastAppRescuePID = pid
+        lastAppRescueAt = now
         let expectedGen = generation
         let expectedPipeTok = pipelineToken
         let physicalID = info.physical.displayID
@@ -1667,8 +1796,16 @@ public final class SplitManager: ObservableObject {
                 }
             }
         } else {
-            // Route through the coalesced off-main audit queue instead of blocking @MainActor on WindowServer IPC.
-            runActiveMonitorTick(expectedGen: expectedGen, expectedPipeTok: expectedPipeTok, force: true)
+            // If a stranded-window badge is already shown, run a coalesced audit so closing/moving windows clears it;
+            // otherwise skip full-system audit unless this PID actually has a window overlapping the parked display.
+            let hasExistingBadge = !strandedWindowApps.isEmpty
+            auditQueue.async { [weak self] in
+                guard hasExistingBadge || WindowGather.hasStrandedWindow(forPID: pid, physicalID: physicalID) else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == expectedGen, self.pipelineToken == expectedPipeTok else { return }
+                    self.runActiveMonitorTick(expectedGen: expectedGen, expectedPipeTok: expectedPipeTok, force: true)
+                }
+            }
         }
     }
 
@@ -1709,11 +1846,13 @@ public final class SplitManager: ObservableObject {
         let delay: Double = captureRetryCount == 1
             ? env.timing.captureRetryFirstDelay
             : Double(captureRetryCount - 1) * env.timing.captureRetryStepDelay
+        let expectedRecTok = captureRecoveryToken
         let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
-                // Validate generation AND pipelineToken BEFORE mutating any shared recovery state.
-                guard self.generation == expectedGen, self.pipelineToken == expectedPipeTok, !self.isSystemPaused,
+                // Validate generation, pipelineToken, AND recovery token BEFORE mutating any shared recovery state.
+                guard self.generation == expectedGen, self.pipelineToken == expectedPipeTok,
+                      self.captureRecoveryToken == expectedRecTok, !self.isSystemPaused,
                       case .active(let info) = self.state else { return }
                 self.captureRecoveryWork = nil
                 let stoppedIndices = self.pendingStoppedPanes
@@ -1731,7 +1870,7 @@ public final class SplitManager: ObservableObject {
                     ? CGColorSpace.displayP3
                     : CGColorSpace.sRGB
                 let captureColorSpace: CFString? = canonicalName
-                let captureQueueDepth = 4
+                let captureQueueDepth = Self.captureQueueDepth
                 let vds = self.virtualDisplays.handles
                 var restarted = 0
                 comp.invalidateSurfaceCache()
@@ -1836,10 +1975,24 @@ public final class SplitManager: ObservableObject {
                         self?.scheduleAuditBurst(duration: 3.0)
                     }
                     self?.rescueActivatedOrLaunchedApp(pid: pid)
-                    // Second pass at +0.4s catches windows revealed only after a Space-switch animation finishes.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                        self?.rescueActivatedOrLaunchedApp(pid: pid)
+                    // Single cancellable trailing check catches delayed/un-minimized windows without stacking timers.
+                    self?.trailingAppRescueWork?.cancel()
+                    let trailing = DispatchWorkItem { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.trailingAppRescueWork = nil
+                            self?.rescueActivatedOrLaunchedApp(pid: pid, bypassDebounce: true)
+                        }
                     }
+                    self?.trailingAppRescueWork = trailing
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: trailing)
+                }
+            }
+        )
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.strandedWindowApps.isEmpty, case .active = self.state, !self.isSystemPaused else { return }
+                    self.runActiveMonitorTick(expectedGen: self.generation, expectedPipeTok: self.pipelineToken, force: true)
                 }
             }
         )
@@ -1854,10 +2007,10 @@ public final class SplitManager: ObservableObject {
                         self?.scheduleAuditBurst(duration: 3.0)
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                        self?.rescueActivatedOrLaunchedApp(pid: pid)
+                        self?.rescueActivatedOrLaunchedApp(pid: pid, bypassDebounce: true)
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.25) { [weak self] in
-                        self?.rescueActivatedOrLaunchedApp(pid: pid)
+                        self?.rescueActivatedOrLaunchedApp(pid: pid, bypassDebounce: true)
                     }
                 }
             }
@@ -1872,7 +2025,7 @@ public final class SplitManager: ObservableObject {
                     self.cursorOverlay.refreshBounds()
                     self.compositor?.forceRedraw()
                     if let front = NSWorkspace.shared.frontmostApplication {
-                        self.rescueActivatedOrLaunchedApp(pid: front.processIdentifier)
+                        self.rescueActivatedOrLaunchedApp(pid: front.processIdentifier, bypassDebounce: true)
                     }
                 }
             }
