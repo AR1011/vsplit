@@ -164,7 +164,6 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
     // Owner-thread-only state (never accessed concurrently once ownership transfers).
     private var consecutiveIdleTicks = 0
     private var lastCommitSec: Double = 0
-    private var lastServicedTargetSec: Double = 0
     private var ewmaCommitSec: Double = 0.0004
     private var flashDetachDeadlineSec: Double = 0
     private var flashLayersAttached = false
@@ -784,44 +783,31 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
         }
 
         let now = CACurrentMediaTime()
-        let linkStep = link.targetTimestamp - link.timestamp
-        let frameDur: Double
-        if linkStep > 0.002 && linkStep < 0.05 {
-            frameDur = linkStep
-        } else if link.duration > 0.002 && link.duration < 0.05 {
-            frameDur = link.duration
-        } else {
-            frameDur = 1.0 / refreshRate
-        }
+        // Always derive frame period from the physical monitor's true refresh rate (never `targetTimestamp - timestamp`,
+        // which can report 2x frame period under macOS double-buffered pipelining and delay late-latch past the next vblank).
+        let nominalDur = 1.0 / refreshRate
+        let frameDur = (link.duration > 0.002 && link.duration < 0.05 && abs(link.duration - nominalDur) < nominalDur * 0.25)
+            ? link.duration
+            : nominalDur
 
-        // Expired target or high-refresh 200–240 Hz display (<= 5 ms frame): disarm any pending timer and commit now.
+        // High-refresh 200–240 Hz display (<= 5 ms frame) or already-expired target: disarm any pending timer and commit now.
         if link.targetTimestamp <= now || frameDur <= 0.005 {
             if let timer { CFRunLoopTimerSetNextFireDate(timer, Self.distantFutureCF) }
-            lastServicedTargetSec = max(lastServicedTargetSec, link.targetTimestamp)
             commitOrIdleOnVBlankThread(link: link, timer: timer)
             return
         }
 
-        // Normalize target to the immediate upcoming vblank boundary so multi-frame jumps never oscillate phase.
-        var target = link.targetTimestamp
-        while (target - now) > frameDur * 1.15 {
-            target -= frameDur
-        }
-        // Guard against double-servicing the exact same vblank target.
-        if abs(target - lastServicedTargetSec) < frameDur * 0.25 {
-            return
-        }
-
-        // Adaptive EWMA late-latch headroom: at least 2.8 ms (or ewmaCommit + 2.2 ms), capped at 50% of frame period.
+        // Clamp the late-latch delay strictly within a single physical frame (`<= frameDur - latchLead`) so the timer
+        // ALWAYS fires before the next vblank tick and never gets overwritten or drops a frame.
         let latchLead = min(frameDur * 0.50, max(0.0028, ewmaCommitSec + 0.0022))
-        let delay = (target - latchLead) - CACurrentMediaTime()
+        let remainingToTarget = link.targetTimestamp - now
+        let cappedRemaining = min(remainingToTarget, frameDur)
+        let delay = cappedRemaining - latchLead
 
         if let timer, delay > 0.0006 {
-            lastServicedTargetSec = target
             CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + delay)
         } else {
             if let timer { CFRunLoopTimerSetNextFireDate(timer, Self.distantFutureCF) }
-            lastServicedTargetSec = target
             commitOrIdleOnVBlankThread(link: link, timer: timer)
         }
     }
