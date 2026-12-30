@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
+import os.lock
 
 /// Pure coordinate projection helper mapping a global CG mouse coordinate inside a virtual display
 /// onto its exact pixel rectangle on the physical Metal canvas.
@@ -128,6 +129,30 @@ public final class CursorOverlayTracker {
     private var currentHotSpotPt: CGPoint = .zero
     private var lastCursorSeed: Int32?
     private var lastShapeHash: Int?
+    private var lastEmittedCGImage: CGImage?
+    private struct ShapeCacheKey: Hashable {
+        let bitmapHash: Int
+        let pixelsWide: Int
+        let pixelsHigh: Int
+        let sizeW10: Int
+        let sizeH10: Int
+        let hotX10: Int
+        let hotY10: Int
+    }
+    private var shapeCache: [ShapeCacheKey: CursorShapeSnapshot] = [:]
+    private var shapeCacheOrder: [ShapeCacheKey] = []
+    private static let maxCachedShapes = 32
+
+    private struct JITProjectionState: Sendable {
+        var active: Bool = false
+        var systemVisible: Bool = true
+        var virtualBounds: [CGRect] = []
+        var paneRectsPx: [CGRect] = []
+        var cursorSizePt: CGSize = .zero
+        var hotSpotPt: CGPoint = .zero
+    }
+    private let jitLock = OSAllocatedUnfairLock(initialState: JITProjectionState())
+
     private var lastSystemVisible: Bool = true
     private var lastMouseCocoa: NSPoint = NSPoint(x: -1e9, y: -1e9)
     private var lastMovementSec: Double = 0
@@ -181,6 +206,7 @@ public final class CursorOverlayTracker {
         self.pollTickCount = 0
         cachedVirtualBounds = virtualIDs.map { CGDisplayBounds($0) }
         cachedPrimaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        syncJITProjectionState(active: true)
         pollCursorShape(force: true, emitPosition: false)
         emitCurrentPosition(force: true)
 
@@ -339,10 +365,55 @@ public final class CursorOverlayTracker {
         cachedVirtualBounds = []
         lastCursorSeed = nil
         lastShapeHash = nil
+        lastEmittedCGImage = nil
+        shapeCache.removeAll()
+        shapeCacheOrder.removeAll()
+        jitLock.withLock {
+            $0 = JITProjectionState()
+        }
         lastProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
         lastActivePaneIndex = -1
         // Reset drag flag silently on teardown without firing synthetic drag-end callbacks into a stopping session.
         isDragging = false
+    }
+
+    private func syncJITProjectionState(active: Bool) {
+        let vBounds = cachedVirtualBounds
+        let pRects = paneRectsPx
+        let sPt = currentSizePt
+        let hPt = currentHotSpotPt
+        let vis = lastSystemVisible
+        jitLock.withLock { state in
+            state.active = active && !vBounds.isEmpty && vBounds.count == pRects.count
+            state.systemVisible = vis
+            state.virtualBounds = vBounds
+            state.paneRectsPx = pRects
+            state.cursorSizePt = sPt
+            state.hotSpotPt = hPt
+        }
+    }
+
+    /// Returns a Swift-6-safe, zero-permission `@Sendable` sampler that reads the live CoreGraphics HID cursor
+    /// coordinate (~13 us) directly at vblank latch time, bypassing AppKit's NSEventThread -> RunLoop.main queue
+    /// without capturing `self`. Returns `nil` when inactive or when the pointer lies outside all virtual displays.
+    public func makeJustInTimeSampler() -> @Sendable () -> CursorCanvasProjector.ProjectedCursor? {
+        let stateLock = jitLock
+        return {
+            let state = stateLock.withLock { $0 }
+            guard state.active else { return nil }
+            guard state.systemVisible else {
+                return CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero, paneIndex: -1)
+            }
+            guard let ev = CGEvent(source: nil) else { return nil }
+            let projected = CursorCanvasProjector.project(
+                cgPoint: ev.location,
+                virtualBounds: state.virtualBounds,
+                paneRectsPx: state.paneRectsPx,
+                cursorSizePt: state.cursorSizePt,
+                hotSpotPt: state.hotSpotPt
+            )
+            return projected.visible ? projected : nil
+        }
     }
 
     /// Re-engages active 60 Hz fallback polling (e.g., on Mission Control entry where NSEvent monitors may pause).
@@ -358,6 +429,7 @@ public final class CursorOverlayTracker {
         guard !virtualIDs.isEmpty else { return }
         cachedVirtualBounds = virtualIDs.map { CGDisplayBounds($0) }
         cachedPrimaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        syncJITProjectionState(active: true)
         pollCursorShape(force: false, emitPosition: false)
         emitCurrentPosition(force: true)
         if pollMode != .active {
@@ -386,6 +458,9 @@ public final class CursorOverlayTracker {
         let sysVisible = CursorSeedBridge.isVisible
         let visibilityChanged = (sysVisible != lastSystemVisible)
         lastSystemVisible = sysVisible
+        if visibilityChanged {
+            syncJITProjectionState(active: !virtualIDs.isEmpty)
+        }
         guard sysVisible else {
             if visibilityChanged && emitPosition {
                 emitCurrentPosition(force: true)
@@ -422,51 +497,70 @@ public final class CursorOverlayTracker {
         let reps = img.representations.compactMap { $0 as? NSBitmapImageRep }
         let bestRep = reps.max(by: { $0.pixelsWide < $1.pixelsWide })
 
-        var pendingHash: Int?
-        if CursorSeedBridge.currentSeed == nil {
-            var hasher = Hasher()
-            if let rep = bestRep, let data = rep.bitmapData {
-                let len = min(rep.bytesPerRow * rep.pixelsHigh, 65536)
-                hasher.combine(bytes: UnsafeRawBufferPointer(start: data, count: len))
-            } else if let tiff = img.tiffRepresentation {
-                hasher.combine(tiff)
+        // Compute content key so we reuse identical retained CGImage objects across cursor transitions
+        // (arrow <-> I-beam <-> hand). CoreAnimation caches uploaded textures by CGImage identity, avoiding
+        // 2-3 ms Mach IPC bitmap re-uploads on every hover change.
+        var hasher = Hasher()
+        if let rep = bestRep, let data = rep.bitmapData {
+            let len = min(rep.bytesPerRow * rep.pixelsHigh, 65536)
+            hasher.combine(bytes: UnsafeRawBufferPointer(start: data, count: len))
+        } else if let tiff = img.tiffRepresentation {
+            hasher.combine(tiff)
+        }
+        let bitmapHash = hasher.finalize()
+        let cacheKey = ShapeCacheKey(
+            bitmapHash: bitmapHash,
+            pixelsWide: bestRep?.pixelsWide ?? 0,
+            pixelsHigh: bestRep?.pixelsHigh ?? 0,
+            sizeW10: Int((sizePt.width * 10).rounded()),
+            sizeH10: Int((sizePt.height * 10).rounded()),
+            hotX10: Int((hot.x * 10).rounded()),
+            hotY10: Int((hot.y * 10).rounded())
+        )
+
+        let snapshot: CursorShapeSnapshot
+        if let cached = shapeCache[cacheKey] {
+            snapshot = cached
+        } else {
+            let cgImage: CGImage?
+            if let bestRep, let cg = bestRep.cgImage {
+                cgImage = cg
+            } else {
+                var rect = NSRect(origin: .zero, size: sizePt)
+                let hints: [NSImageRep.HintKey: Any] = [.ctm: AffineTransform(scale: 2.0)]
+                cgImage = img.cgImage(forProposedRect: &rect, context: nil, hints: hints)
             }
-            hasher.combine(Int((hot.x * 10).rounded()))
-            hasher.combine(Int((hot.y * 10).rounded()))
-            hasher.combine(Int((sizePt.width * 10).rounded()))
-            hasher.combine(Int((sizePt.height * 10).rounded()))
-            let h = hasher.finalize()
-            if !force && h == lastShapeHash {
+            guard let cgImage else {
                 if visibilityChanged && emitPosition {
                     emitCurrentPosition(force: true)
                 }
                 return
             }
-            pendingHash = h
-        }
-
-        let cgImage: CGImage?
-        if let bestRep, let cg = bestRep.cgImage {
-            cgImage = cg
-        } else {
-            var rect = NSRect(origin: .zero, size: sizePt)
-            let hints: [NSImageRep.HintKey: Any] = [.ctm: AffineTransform(scale: 2.0)]
-            cgImage = img.cgImage(forProposedRect: &rect, context: nil, hints: hints)
-        }
-        guard let cgImage else {
-            if visibilityChanged && emitPosition {
-                emitCurrentPosition(force: true)
+            let fresh = CursorShapeSnapshot(cgImage: cgImage, sizePt: sizePt, hotSpotPt: hot)
+            if shapeCache.count >= Self.maxCachedShapes, let oldest = shapeCacheOrder.first {
+                shapeCacheOrder.removeFirst()
+                shapeCache.removeValue(forKey: oldest)
             }
-            return
+            shapeCache[cacheKey] = fresh
+            shapeCacheOrder.append(cacheKey)
+            snapshot = fresh
         }
 
-        // Commit seed/hash strictly AFTER successful bitmap extraction so transient failures retry cleanly.
+        // Commit seed/hash strictly AFTER successful bitmap lookup/extraction so transient failures retry cleanly.
         if let pendingSeed { lastCursorSeed = pendingSeed }
-        if let pendingHash { lastShapeHash = pendingHash }
-        currentSizePt = sizePt
-        currentHotSpotPt = hot
-        onShapeChange?(CursorShapeSnapshot(cgImage: cgImage, sizePt: sizePt, hotSpotPt: hot))
-        if emitPosition {
+        lastShapeHash = cacheKey.hashValue
+        let geometryChanged = currentSizePt != snapshot.sizePt || currentHotSpotPt != snapshot.hotSpotPt
+        currentSizePt = snapshot.sizePt
+        currentHotSpotPt = snapshot.hotSpotPt
+        syncJITProjectionState(active: !virtualIDs.isEmpty)
+
+        // Skip redundant CoreAnimation texture assignment if macOS bumped the cursor seed without changing pixels.
+        let imageChanged = force || (lastEmittedCGImage !== snapshot.cgImage)
+        if imageChanged {
+            lastEmittedCGImage = snapshot.cgImage
+            onShapeChange?(snapshot)
+        }
+        if emitPosition && (imageChanged || geometryChanged || visibilityChanged) {
             emitCurrentPosition(force: true)
         }
     }

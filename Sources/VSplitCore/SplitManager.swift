@@ -1117,6 +1117,9 @@ public final class SplitManager: ObservableObject {
                 cursorOverlay.onPositionChange = { [weak comp] proj in
                     comp?.updateCursorPosition(proj)
                 }
+                if let directComp = comp as? DirectSurfaceCompositor {
+                    directComp.setJustInTimeCursorSampler(cursorOverlay.makeJustInTimeSampler())
+                }
             } else if config.decoupledCursorLayer {
                 comp.clearMetalCursor()
                 cursorOverlay.onShapeChange = { [weak window] snap in

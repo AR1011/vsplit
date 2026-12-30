@@ -173,6 +173,8 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
     private var paneLastSurfaceSizePx: [CGSize]
     private var lastCursorBoundsSize: CGSize = .zero
     private var lastCursorImageSizePx: CGSize = .zero
+    private var lastCommittedCursorPos: CGPoint = CGPoint(x: -1e9, y: -1e9)
+    private var lastCommittedCursorVisible = false
     private var scratchSnapBuffers: [CVPixelBuffer?]
     private var scratchRetiredBuffers: [CVPixelBuffer?]
 
@@ -198,6 +200,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
     private var cursorImageDirty = false
     private var cursorProjected = CursorCanvasProjector.ProjectedCursor(visible: false, canvasRectPx: .zero)
     private var cursorPosDirty = false
+    private var jitCursorSampler: (@Sendable () -> CursorCanvasProjector.ProjectedCursor?)?
 
     // Layout geometry (protected by `lock`)
     private var rootBounds: CGRect = .zero
@@ -361,6 +364,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
         pendingCursorImage = nil
         cursorImageDirty = false
         cursorPosDirty = false
+        jitCursorSampler = nil
         layoutDirty = false
         seamVisibilityDirty = false
         seamFlashRequested = false
@@ -934,6 +938,12 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
         // Plain opaque CALayer hierarchy already renders dark background with zero drawables.
     }
 
+    /// Registers an optional thread-safe just-in-time cursor sampler invoked on the vblank owner thread
+    /// immediately before `CATransaction.commit()` (~2.8 ms before scanout) to eliminate AppKit event-loop latency.
+    public func setJustInTimeCursorSampler(_ sampler: (@Sendable () -> CursorCanvasProjector.ProjectedCursor?)?) {
+        lock.withLock { jitCursorSampler = sampler }
+    }
+
     public func updateCursorShape(_ snapshot: CursorShapeSnapshot) {
         var displaced: CGImage?
         lock.lock()
@@ -1128,6 +1138,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
         var showSeam = false
         var doFlash = false
         var isFallbackMode = false
+        var jitSampler: (@Sendable () -> CursorCanvasProjector.ProjectedCursor?)?
 
         lock.lock()
         if stopped {
@@ -1206,11 +1217,31 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
         showSeam = showSeamDivider
         doFlash = seamFlashRequested
         seamFlashRequested = false
+        jitSampler = jitCursorSampler
         lock.unlock()
+
+        // Just-in-time late-latching cursor sample: read the live CoreGraphics HID cursor coordinate (~13 us)
+        // right before CATransaction.commit() so mouse movement bypasses AppKit's NSEventThread -> RunLoop.main
+        // latency while the vblank thread is already awake (0% extra idle CPU).
+        var cursorMovedByJIT = false
+        if let jitSampler, (posDirty || lastCommittedCursorVisible) {
+            if let liveProj = jitSampler() {
+                if !liveProj.visible {
+                    if proj.visible || lastCommittedCursorVisible {
+                        proj = liveProj
+                        cursorMovedByJIT = true
+                    }
+                } else if liveProj != proj {
+                    proj = liveProj
+                    cursorMovedByJIT = true
+                }
+            }
+        }
 
         let commitStartSec = CACurrentMediaTime()
         var presentedNewMask: UInt64 = 0
         var presentedRedrawMask: UInt64 = 0
+        var cursorLayerMutated = imgDirty
         let combinedMask = newMask | redrawOnlyMask
 
         autoreleasepool {
@@ -1282,7 +1313,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
                 cursorLayer.contents = img
                 lastCursorImageSizePx = img.map { CGSize(width: CGFloat($0.width), height: CGFloat($0.height)) } ?? .zero
             }
-            if posDirty || (imgDirty && proj.visible) {
+            if posDirty || cursorMovedByJIT || (imgDirty && proj.visible) {
                 if proj.visible, bounds.width > 0, bounds.height > 0, canvasSizePx.width > 0, canvasSizePx.height > 0 {
                     let scaleX = bounds.width / canvasSizePx.width
                     let scaleY = bounds.height / canvasSizePx.height
@@ -1296,6 +1327,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
                     if abs(w - lastCursorBoundsSize.width) > 0.01 || abs(h - lastCursorBoundsSize.height) > 0.01 {
                         cursorLayer.bounds = CGRect(x: 0, y: 0, width: w, height: h)
                         lastCursorBoundsSize = CGSize(width: w, height: h)
+                        cursorLayerMutated = true
                     }
                     let cursorIsOneToOne = lastCursorImageSizePx.width > 0
                         && abs(lastCursorImageSizePx.width - w * clampedScale) < 0.5
@@ -1304,13 +1336,25 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
                     if cursorLayer.minificationFilter != cFilter {
                         cursorLayer.minificationFilter = cFilter
                         cursorLayer.magnificationFilter = cFilter
+                        cursorLayerMutated = true
                     }
-                    cursorLayer.position = CGPoint(x: x + w * 0.5, y: y + h * 0.5)
+                    let newPos = CGPoint(x: x + w * 0.5, y: y + h * 0.5)
+                    if abs(newPos.x - lastCommittedCursorPos.x) > 0.01 || abs(newPos.y - lastCommittedCursorPos.y) > 0.01 {
+                        cursorLayer.position = newPos
+                        lastCommittedCursorPos = newPos
+                        cursorLayerMutated = true
+                    }
                     if cursorLayer.isHidden {
                         cursorLayer.isHidden = false
+                        cursorLayerMutated = true
                     }
-                } else if !cursorLayer.isHidden {
-                    cursorLayer.isHidden = true
+                    lastCommittedCursorVisible = true
+                } else {
+                    if !cursorLayer.isHidden {
+                        cursorLayer.isHidden = true
+                        cursorLayerMutated = true
+                    }
+                    lastCommittedCursorVisible = false
                 }
             }
 
@@ -1334,7 +1378,7 @@ public final class DirectSurfaceCompositor: DisplayCompositor {
         // presented frames (never evicting `previousBuffers` on `forceRedraw()` or missing IOSurface).
         var retiredCount = 0
         let commitDurationMs = commitDurSec * 1000.0
-        let hadCursorUpdate = imgDirty || posDirty
+        let hadCursorUpdate = cursorLayerMutated
         let presentedAnyMask = presentedNewMask | presentedRedrawMask
         var newlyPresented: UInt64 = 0
         var cb: ((UInt64) -> Void)?
